@@ -27,6 +27,7 @@ import LoginPage from '@/pages/login';
 import ProfilePage from '@/pages/profile';
 import ChangePasswordPage from '@/pages/change-password';
 import PowerAutomateGuidePage from '@/pages/power-automate-guide';
+import SmtpEmailPage from '@/pages/smtp-email';
 
 import NotFoundPage from '@/pages/not-found';
 import { MealStoreProvider } from '@/lib/meal-store';
@@ -57,6 +58,7 @@ function App() {
                       <Route path="admin-meal" element={<AdminRoute role="meal"><AdminMonitoringPage /></AdminRoute>} />
                       <Route path="panduan-power-automate" element={<AdminRoute role="request-admin"><PowerAutomateGuidePage /></AdminRoute>} />
                       <Route path="kelola-pengguna" element={<AdminRoute role="user-admin"><UserManagementPage /></AdminRoute>} />
+                      <Route path="smtp-email" element={<AdminRoute role="user-admin"><SmtpEmailPage /></AdminRoute>} />
                       <Route path="profile" element={<ProfilePage />} />
                       <Route path="*" element={<NotFoundPage />} />
                     </Route>

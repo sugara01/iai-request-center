@@ -19,6 +19,16 @@ import {
   setSessionCookie,
 } from './auth.mjs';
 import { mapInboxApproval, mapUserNotification, mealGroupHasPendingApproval } from './inbox.mjs';
+import {
+  encryptPassword,
+  enqueueEmail,
+  getRoleRecipients,
+  getSmtpSettings,
+  processEmailQueue,
+  sendTestEmail,
+  testSmtpConnection,
+  validateTemplatePlaceholders,
+} from './email.mjs';
 
 const { Pool } = pg;
 const port = Number(process.env.API_PORT ?? 3001);
@@ -114,6 +124,221 @@ app.post('/api/auth/login', async (req, res) => {
 });
 
 app.use('/api', createAuthMiddleware(pool));
+
+app.get('/api/email/smtp', async (req, res) => {
+  await requireUserAdmin(req);
+  res.json(await getSmtpSettings(pool));
+});
+
+app.put('/api/email/smtp', async (req, res) => {
+  await requireUserAdmin(req);
+  const body = req.body ?? {};
+  const enabled = requireBoolean(body.enabled, 'enabled');
+  const host = String(body.host ?? '').trim();
+  const port = Number(body.port);
+  const security = String(body.security ?? 'None');
+  const authenticationRequired = requireBoolean(body.authenticationRequired, 'authenticationRequired');
+  const username = String(body.username ?? '').trim();
+  const senderEmail = String(body.senderEmail ?? '').trim().toLowerCase();
+  const senderName = String(body.senderName ?? '').trim();
+  const replyTo = String(body.replyTo ?? '').trim().toLowerCase();
+  const connectionTimeoutMs = Number(body.connectionTimeoutMs);
+  const maximumRetryAttempts = Number(body.maximumRetryAttempts);
+  if (!host) throw new HttpError(400, 'SMTP host is required.');
+  if (!Number.isInteger(port) || port < 1 || port > 65535) throw new HttpError(400, 'SMTP port is invalid.');
+  if (!['None', 'STARTTLS', 'SSL/TLS'].includes(security)) throw new HttpError(400, 'Connection security is invalid.');
+  if (authenticationRequired && !username) throw new HttpError(400, 'SMTP username is required.');
+  if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(senderEmail)) throw new HttpError(400, 'Sender email is invalid.');
+  if (replyTo && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(replyTo)) throw new HttpError(400, 'Reply-To email is invalid.');
+  if (!Number.isInteger(connectionTimeoutMs) || connectionTimeoutMs < 1000 || connectionTimeoutMs > 120000) throw new HttpError(400, 'Connection timeout is invalid.');
+  if (!Number.isInteger(maximumRetryAttempts) || maximumRetryAttempts < 1 || maximumRetryAttempts > 5) throw new HttpError(400, 'Maximum retry attempts is invalid.');
+
+  let encrypted = null;
+  if (typeof body.password === 'string' && body.password) {
+    try {
+      encrypted = encryptPassword(body.password);
+    } catch (error) {
+      throw new HttpError(500, error instanceof Error ? error.message : 'Could not protect SMTP credentials.');
+    }
+  }
+  await pool.query(
+    `INSERT INTO smtp_settings (
+       id, enabled, host, port, security, authentication_required, username,
+       encrypted_password, password_iv, password_tag, sender_email, sender_name, reply_to,
+       connection_timeout_ms, maximum_retry_attempts, updated_at
+     ) VALUES (
+       1,$1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,NOW()
+     )
+     ON CONFLICT (id) DO UPDATE SET
+       enabled = EXCLUDED.enabled,
+       host = EXCLUDED.host,
+       port = EXCLUDED.port,
+       security = EXCLUDED.security,
+       authentication_required = EXCLUDED.authentication_required,
+       username = EXCLUDED.username,
+       encrypted_password = CASE WHEN EXCLUDED.encrypted_password IS NULL
+         THEN smtp_settings.encrypted_password ELSE EXCLUDED.encrypted_password END,
+       password_iv = CASE WHEN EXCLUDED.password_iv IS NULL
+         THEN smtp_settings.password_iv ELSE EXCLUDED.password_iv END,
+       password_tag = CASE WHEN EXCLUDED.password_tag IS NULL
+         THEN smtp_settings.password_tag ELSE EXCLUDED.password_tag END,
+       sender_email = EXCLUDED.sender_email,
+       sender_name = EXCLUDED.sender_name,
+       reply_to = EXCLUDED.reply_to,
+       connection_timeout_ms = EXCLUDED.connection_timeout_ms,
+       maximum_retry_attempts = EXCLUDED.maximum_retry_attempts,
+       updated_at = NOW()`,
+    [
+      enabled, host, port, security, authenticationRequired, username,
+      encrypted?.ciphertext ?? null, encrypted?.iv ?? null, encrypted?.tag ?? null,
+      senderEmail, senderName, replyTo || null, connectionTimeoutMs, maximumRetryAttempts,
+    ],
+  );
+  await writeAudit(req.user.email, 'smtp_settings', '1', 'update', { enabled, host, port, security, authenticationRequired });
+  res.json(await getSmtpSettings(pool));
+});
+
+app.post('/api/email/smtp/test', async (req, res) => {
+  await requireUserAdmin(req);
+  try {
+    const result = await testSmtpConnection(pool);
+    await writeAudit(req.user.email, 'smtp', 'connection', 'test', { status: result.status });
+    res.json(result);
+  } catch (error) {
+    await pool.query(
+      `UPDATE smtp_settings SET last_test_status = 'Failed', last_test_at = NOW(), updated_at = NOW() WHERE id = 1`,
+    );
+    await writeAudit(req.user.email, 'smtp', 'connection', 'test', { status: 'Failed' });
+    throw new HttpError(400, 'SMTP connection failed.');
+  }
+});
+
+app.post('/api/email/test', async (req, res) => {
+  await requireUserAdmin(req);
+  const recipient = String(req.body?.recipient ?? '').trim();
+  try {
+    const result = await sendTestEmail(pool, recipient, req.body?.language === 'en' ? 'en' : 'id');
+    await writeAudit(req.user.email, 'smtp', recipient, 'send_test', { status: 'Sent' });
+    res.json(result);
+  } catch (error) {
+    await writeAudit(req.user.email, 'smtp', recipient, 'send_test', { status: 'Failed' });
+    throw new HttpError(400, 'Test email could not be sent.');
+  }
+});
+
+app.get('/api/email/templates', async (req, res) => {
+  await requireUserAdmin(req);
+  const { rows } = await pool.query(
+    'SELECT id, module, event_key, template_key, template_name, subject_id, subject_en, body_id, body_en, is_active, version, updated_at FROM email_templates ORDER BY module, template_name',
+  );
+  res.json(rows);
+});
+
+app.put('/api/email/templates/:templateKey', async (req, res) => {
+  await requireUserAdmin(req);
+  const key = requireString(req.params.templateKey, 'templateKey', 100);
+  const { rows } = await pool.query('SELECT module FROM email_templates WHERE template_key = $1', [key]);
+  if (!rows[0]) throw new HttpError(404, 'Email template was not found.');
+  const subjectId = requireString(req.body?.subjectId, 'subjectId', 500);
+  const subjectEn = requireString(req.body?.subjectEn, 'subjectEn', 500);
+  const bodyId = requireString(req.body?.bodyId, 'bodyId', 100000);
+  const bodyEn = requireString(req.body?.bodyEn, 'bodyEn', 100000);
+  const unknown = [...new Set([
+    ...validateTemplatePlaceholders(rows[0].module, subjectId),
+    ...validateTemplatePlaceholders(rows[0].module, subjectEn),
+    ...validateTemplatePlaceholders(rows[0].module, bodyId),
+    ...validateTemplatePlaceholders(rows[0].module, bodyEn),
+  ])];
+  if (unknown.length) throw new HttpError(400, `Unknown placeholders: ${unknown.map((item) => `{{${item}}}`).join(', ')}`);
+  const { rows: updated } = await pool.query(
+    `UPDATE email_templates
+     SET subject_id=$2, subject_en=$3, body_id=$4, body_en=$5, is_active=$6,
+         version=version+1, updated_at=NOW()
+     WHERE template_key=$1
+     RETURNING id, module, event_key, template_key, template_name, subject_id, subject_en, body_id, body_en, is_active, version, updated_at`,
+    [key, subjectId, subjectEn, bodyId, bodyEn, requireBoolean(req.body?.isActive ?? true, 'isActive')],
+  );
+  await writeAudit(req.user.email, 'email_template', key, 'update', {});
+  res.json(updated[0]);
+});
+
+app.post('/api/email/templates/:templateKey/restore', async (req, res) => {
+  await requireUserAdmin(req);
+  const key = requireString(req.params.templateKey, 'templateKey', 100);
+  const { rows } = await pool.query(
+    'UPDATE email_templates SET is_active=TRUE, version=version+1, updated_at=NOW() WHERE template_key=$1 RETURNING template_key',
+    [key],
+  );
+  if (!rows[0]) throw new HttpError(404, 'Email template was not found.');
+  await writeAudit(req.user.email, 'email_template', key, 'restore', {});
+  res.json({ restored: true });
+});
+
+app.get('/api/email/audit', async (req, res) => {
+  await requireUserAdmin(req);
+  const page = Math.max(1, Number.parseInt(String(req.query.page ?? '1'), 10) || 1);
+  const pageSize = Math.max(1, Math.min(100, Number.parseInt(String(req.query.pageSize ?? '20'), 10) || 20));
+  const conditions = [];
+  const values = [];
+  const add = (value) => { values.push(value); return `$${values.length}` };
+  if (req.query.module) { conditions.push(`module = ${add(String(req.query.module))}`); }
+  if (req.query.event) { conditions.push(`event_type = ${add(String(req.query.event))}`); }
+  if (req.query.status) { conditions.push(`status = ${add(String(req.query.status))}`); }
+  if (req.query.recipient) { conditions.push(`recipient ILIKE ${add(`%${String(req.query.recipient)}%`)}`); }
+  if (req.query.requestId) { conditions.push(`related_request_id = ${add(String(req.query.requestId))}`); }
+  if (req.query.search) {
+    const placeholder = add(`%${String(req.query.search)}%`);
+    conditions.push(`(recipient ILIKE ${placeholder} OR subject ILIKE ${placeholder} OR COALESCE(related_request_id,'') ILIKE ${placeholder})`);
+  }
+  if (req.query.dateFrom) { conditions.push(`created_at >= ${add(`${String(req.query.dateFrom)}T00:00:00Z`)}`); }
+  if (req.query.dateTo) { conditions.push(`created_at <= ${add(`${String(req.query.dateTo)}T23:59:59Z`)}`); }
+  const where = conditions.length ? `WHERE ${conditions.join(' AND ')}` : '';
+  const count = await pool.query(`SELECT COUNT(*)::INTEGER AS total FROM email_deliveries ${where}`, values);
+  values.push(pageSize);
+  const offset = (page - 1) * pageSize;
+  values.push(offset);
+  const { rows } = await pool.query(
+    `SELECT id,event_type,module,related_request_id,recipient,cc,bcc,subject,template_key,status,
+            attempt_count,sent_at,failed_at,error_message,created_at
+     FROM email_deliveries ${where}
+     ORDER BY created_at DESC, id DESC
+     LIMIT $${values.length - 1} OFFSET $${values.length}`,
+    values,
+  );
+  res.json({ items: rows, total: count.rows[0].total, page, pageSize });
+});
+
+app.get('/api/email/audit/:id', async (req, res) => {
+  await requireUserAdmin(req);
+  const id = parseId(req.params.id);
+  const { rows } = await pool.query(
+    `SELECT d.*, COALESCE(
+       (SELECT json_agg(json_build_object(
+         'attemptNumber',a.attempt_number,'status',a.status,'smtpResponse',a.smtp_response,
+         'errorMessage',a.error_message,'attemptedAt',a.attempted_at
+       ) ORDER BY a.attempt_number) FROM email_delivery_attempts a WHERE a.delivery_id=d.id),
+       '[]'::JSON
+     ) AS attempts
+     FROM email_deliveries d WHERE d.id=$1`,
+    [id],
+  );
+  if (!rows[0]) throw new HttpError(404, 'Email audit record was not found.');
+  res.json(rows[0]);
+});
+
+app.post('/api/email/audit/:id/retry', async (req, res) => {
+  await requireUserAdmin(req);
+  const id = parseId(req.params.id);
+  const { rows } = await pool.query(
+    `UPDATE email_deliveries SET status='Queued', failed_at=NULL, next_attempt_at=NOW()
+     WHERE id=$1 AND status='Failed'
+     RETURNING id`,
+    [id],
+  );
+  if (!rows[0]) throw new HttpError(409, 'Only a Failed email can be retried.');
+  await writeAudit(req.user.email, 'email_delivery', String(id), 'retry', {});
+  res.json({ retried: true });
+});
 
 app.post('/api/auth/logout', async (req, res) => {
   await pool.query('UPDATE auth_sessions SET revoked_at = NOW() WHERE id = $1 AND revoked_at IS NULL', [req.user.sessionId]);
@@ -331,6 +556,7 @@ app.post('/api/auth/change-password', async (req, res) => {
     client.release();
   }
   await writeAudit(req.user.email, 'user', req.user.email, 'change_password', {});
+  await enqueueAccountEmail(req.user.email, req.user.fullName ?? req.user.email, 'password_changed', 'password_changed');
   res.json({ message: 'Password changed successfully.' });
 });
 
@@ -361,6 +587,7 @@ app.post('/api/users', async (req, res) => {
     ],
   );
   await writeAudit(req.user.email, 'user', user.email, 'create', { role: user.role });
+  await enqueueAccountEmail(user.email, user.displayName, 'account_created', 'created');
   res.status(201).json(mapManagedUser(rows[0]));
 });
 
@@ -429,6 +656,7 @@ app.patch('/api/users/:id/status', async (req, res) => {
     );
   }
   await writeAudit(req.user.email, 'user', rows[0].email, isActive ? 'enable' : 'disable', {});
+  await enqueueAccountEmail(rows[0].email, rows[0].display_name, isActive ? 'account_enabled' : 'account_disabled', isActive ? 'enabled' : 'disabled');
   res.json(mapManagedUser(rows[0]));
 });
 
@@ -465,6 +693,7 @@ app.post('/api/users/:id/reset-password', async (req, res) => {
     client.release();
   }
   await writeAudit(req.user.email, 'user', email, 'reset_password', {});
+  await enqueueAccountEmail(email, current.display_name, 'password_reset', 'password_reset');
   res.json({ message: 'Password reset to the initial password; it must be changed at first login.' });
 });
 
@@ -626,6 +855,7 @@ app.post('/api/meal-requests', async (req, res) => {
     });
     await connection.query('COMMIT');
     await writeAudit(req.user.email, 'meal_request', requestId, 'create_group', { recordCount: created.length });
+    await enqueueMealRequestEmails(created, 'submitted', req.user.email);
     res.status(201).json(created.map(mapMealRequest));
   } catch (error) {
     await connection.query('ROLLBACK');
@@ -686,6 +916,9 @@ app.patch('/api/meal-requests/:requestId/status', async (req, res) => {
     connection.release();
   }
   await writeAudit(req.user.email, 'meal_request', req.params.requestId, 'update_group_status', { status });
+  if (status === 'Approved' || status === 'Rejected') {
+    await enqueueMealStatusEmail(req.params.requestId, rows, status, req.user.email);
+  }
   res.json(rows.map(mapMealRequest));
 });
 
@@ -807,6 +1040,7 @@ app.post('/api/vehicle-requests', async (req, res) => {
     connection.release();
   }
   await writeAudit(req.user.email, 'vehicle_request', requestNumber, 'create', {});
+  await enqueueVehicleSubmittedEmail(created, req.user.email);
   res.status(201).json(mapVehicleRequest(created));
 });
 
@@ -939,6 +1173,7 @@ app.patch('/api/vehicle-requests/:id', async (req, res) => {
     }
     await connection.query('COMMIT');
     await writeAudit(req.user.email, 'vehicle_request', current.request_number, 'update', body);
+    await enqueueVehicleStatusEmail(rows[0], status, req.user.email);
     res.json(mapVehicleRequest(rows[0]));
   } catch (error) {
     await connection.query('ROLLBACK');
@@ -1142,6 +1377,177 @@ async function insertUserNotification(client, email, eventType, relatedEntityTyp
   );
 }
 
+async function enqueueAccountEmail(email, displayName, templateKey, eventType) {
+  await enqueueEmail(pool, {
+    eventType,
+    module: 'account',
+    recipient: email,
+    templateKey,
+    idempotencyKey: `account_${eventType}_${email}_${new Date().toISOString()}`,
+    values: {
+      display_name: displayName,
+      email,
+      account_status: eventType === 'disabled' ? 'Disabled' : eventType === 'enabled' ? 'Enabled' : 'Active',
+      action_date: new Date().toISOString(),
+    },
+  });
+}
+
+async function enqueueVehicleSubmittedEmail(row, createdBy) {
+  const values = {
+    request_id: row.request_number,
+    requester_name: row.requester_name,
+    requester_email: row.requester_email,
+    current_status: 'Submitted',
+    created_date: row.created_at,
+    destination: row.destination_key,
+    destination_detail: row.destination_other ?? '',
+    pickup_date: row.pickup_date,
+    pickup_time: row.pickup_time,
+    pickup_point: row.pickup_point,
+    purpose: row.purpose,
+  };
+  await enqueueEmail(pool, {
+    eventType: 'vehicle_submitted',
+    module: 'vehicle',
+    relatedRequestId: row.request_number,
+    recipient: row.requester_email,
+    templateKey: 'vehicle_submitted',
+    idempotencyKey: `vehicle_submitted_${row.request_number}`,
+    values,
+    createdBy,
+  });
+  for (const recipient of await getRoleRecipients(pool, 'vehicle_admin', row.requester_email)) {
+    await enqueueEmail(pool, {
+      eventType: 'vehicle_submitted_action_required',
+      module: 'vehicle',
+      relatedRequestId: row.request_number,
+      recipient,
+      templateKey: 'vehicle_submitted',
+      idempotencyKey: `vehicle_submitted_action_required_${row.request_number}`,
+      values,
+      createdBy,
+    });
+  }
+}
+
+async function enqueueVehicleStatusEmail(row, status, createdBy) {
+  if (!['PendingPlantDirectorApproval', 'RejectedVehicleNotAvailable', 'Approved', 'RejectedPlantDirector'].includes(status)) return;
+  const eventType = status === 'PendingPlantDirectorApproval'
+    ? 'vehicle_available'
+    : status === 'RejectedVehicleNotAvailable'
+      ? 'vehicle_not_available'
+      : status === 'Approved'
+        ? 'vehicle_approved'
+        : 'vehicle_rejected';
+  const templateKey = eventType;
+  const values = {
+    request_id: row.request_number,
+    requester_name: row.requester_name,
+    requester_email: row.requester_email,
+    current_status: status,
+    updated_date: row.last_update,
+    action_date: row.last_update,
+    admin_decision: row.admin_decision_key ?? '',
+    admin_notes: row.admin_note ?? '',
+    plant_director_decision: row.director_decision_key ?? '',
+    plant_director_notes: row.director_note ?? '',
+  };
+  await enqueueEmail(pool, {
+    eventType,
+    module: 'vehicle',
+    relatedRequestId: row.request_number,
+    recipient: row.requester_email,
+    templateKey,
+    idempotencyKey: `${eventType}_${row.request_number}`,
+    values,
+    createdBy,
+  });
+  if (status === 'PendingPlantDirectorApproval') {
+    for (const recipient of await getRoleRecipients(pool, 'approver_doa', row.requester_email)) {
+      await enqueueEmail(pool, {
+        eventType: 'vehicle_available_action_required',
+        module: 'vehicle',
+        relatedRequestId: row.request_number,
+        recipient,
+        templateKey,
+        idempotencyKey: `vehicle_available_action_required_${row.request_number}`,
+        values,
+        createdBy,
+      });
+    }
+  }
+}
+
+async function enqueueMealRequestEmails(rows, eventType, createdBy) {
+  const first = rows[0];
+  if (!first) return;
+  const values = {
+    request_id: first.request_id,
+    requester_name: first.requester_name,
+    requester_email: first.requester_email,
+    current_status: 'Submitted',
+    created_date: first.created_at,
+    department: first.department,
+    purpose: first.purpose,
+    start_date: first.start_date,
+    end_date: first.end_date,
+    duration_hours: first.duration_hours ?? '',
+    meal_category: first.meal_category,
+    quantity: first.quantity,
+    additional: first.additional,
+  };
+  await enqueueEmail(pool, {
+    eventType: 'meal_submitted',
+    module: 'meal',
+    relatedRequestId: first.request_id,
+    recipient: first.requester_email,
+    templateKey: 'meal_submitted',
+    idempotencyKey: `meal_submitted_${first.request_id}`,
+    values,
+    createdBy,
+  });
+  for (const recipient of await getRoleRecipients(pool, 'meal_admin', first.requester_email)) {
+    await enqueueEmail(pool, {
+      eventType: 'meal_submitted_action_required',
+      module: 'meal',
+      relatedRequestId: first.request_id,
+      recipient,
+      templateKey: 'meal_submitted',
+      idempotencyKey: `meal_submitted_action_required_${first.request_id}`,
+      values,
+      createdBy,
+    });
+  }
+}
+
+async function enqueueMealStatusEmail(requestId, rows, status, createdBy) {
+  const first = rows[0];
+  if (!first) return;
+  const templateKey = status === 'Approved' ? 'meal_approved' : 'meal_rejected';
+  await enqueueEmail(pool, {
+    eventType: status === 'Approved' ? 'meal_approved' : 'meal_rejected',
+    module: 'meal',
+    relatedRequestId: requestId,
+    recipient: first.requester_email,
+    templateKey,
+    idempotencyKey: `${templateKey}_${requestId}`,
+    values: {
+      request_id: requestId,
+      requester_name: first.requester_name,
+      requester_email: first.requester_email,
+      current_status: status,
+      action_date: new Date().toISOString(),
+      department: first.department,
+      start_date: first.start_date,
+      end_date: first.end_date,
+      meal_category: first.meal_category,
+      quantity: first.quantity,
+    },
+    createdBy,
+  });
+}
+
 function mapManagedUser(row) {
   return {
     id: Number(row.id),
@@ -1318,6 +1724,15 @@ const schema = await readFile(new URL('./schema.sql', import.meta.url), 'utf8');
 await pool.query(schema);
 await migrateAdminAccess();
 await pool.query('SELECT 1');
+const emailWorker = setInterval(() => {
+  processEmailQueue(pool).catch((error) => {
+    console.error('Email queue processing failed:', error instanceof Error ? error.message : 'Unknown error');
+  });
+}, 30_000);
+emailWorker.unref();
+processEmailQueue(pool).catch((error) => {
+  console.error('Email queue processing failed:', error instanceof Error ? error.message : 'Unknown error');
+});
 createServer(app).listen(port, '127.0.0.1', () => {
   console.log(`IAI Request Center API listening on http://localhost:${port}`);
 });

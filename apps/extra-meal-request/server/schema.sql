@@ -178,6 +178,144 @@ CREATE TABLE IF NOT EXISTS audit_log (
   created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 
+CREATE TABLE IF NOT EXISTS smtp_settings (
+  id SMALLINT PRIMARY KEY DEFAULT 1 CHECK (id = 1),
+  enabled BOOLEAN NOT NULL DEFAULT FALSE,
+  host TEXT,
+  port INTEGER NOT NULL DEFAULT 25 CHECK (port BETWEEN 1 AND 65535),
+  security TEXT NOT NULL DEFAULT 'None' CHECK (security IN ('None', 'STARTTLS', 'SSL/TLS')),
+  authentication_required BOOLEAN NOT NULL DEFAULT FALSE,
+  username TEXT,
+  encrypted_password TEXT,
+  password_iv TEXT,
+  password_tag TEXT,
+  sender_email TEXT,
+  sender_name TEXT,
+  reply_to TEXT,
+  connection_timeout_ms INTEGER NOT NULL DEFAULT 10000 CHECK (connection_timeout_ms BETWEEN 1000 AND 120000),
+  maximum_retry_attempts INTEGER NOT NULL DEFAULT 3 CHECK (maximum_retry_attempts BETWEEN 1 AND 5),
+  last_test_status TEXT,
+  last_test_at TIMESTAMPTZ,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE TABLE IF NOT EXISTS email_templates (
+  id BIGSERIAL PRIMARY KEY,
+  module TEXT NOT NULL CHECK (module IN ('vehicle', 'meal', 'account')),
+  event_key TEXT NOT NULL,
+  template_key TEXT NOT NULL UNIQUE,
+  template_name TEXT NOT NULL,
+  subject_id TEXT NOT NULL,
+  subject_en TEXT NOT NULL,
+  body_id TEXT NOT NULL,
+  body_en TEXT NOT NULL,
+  is_active BOOLEAN NOT NULL DEFAULT TRUE,
+  version INTEGER NOT NULL DEFAULT 1,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE UNIQUE INDEX IF NOT EXISTS email_templates_module_event_idx
+  ON email_templates (module, event_key);
+
+CREATE TABLE IF NOT EXISTS email_deliveries (
+  id BIGSERIAL PRIMARY KEY,
+  event_type TEXT NOT NULL,
+  module TEXT NOT NULL,
+  related_request_id TEXT,
+  recipient TEXT NOT NULL,
+  cc TEXT[] NOT NULL DEFAULT ARRAY[]::TEXT[],
+  bcc TEXT[] NOT NULL DEFAULT ARRAY[]::TEXT[],
+  subject TEXT NOT NULL,
+  template_key TEXT NOT NULL,
+  status TEXT NOT NULL DEFAULT 'Queued' CHECK (status IN ('Queued', 'Sent', 'Failed')),
+  attempt_count INTEGER NOT NULL DEFAULT 0,
+  rendered_html TEXT,
+  smtp_response TEXT,
+  error_message TEXT,
+  idempotency_key TEXT NOT NULL,
+  sent_at TIMESTAMPTZ,
+  failed_at TIMESTAMPTZ,
+  next_attempt_at TIMESTAMPTZ,
+  created_by TEXT,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE UNIQUE INDEX IF NOT EXISTS email_deliveries_idempotency_recipient_idx
+  ON email_deliveries (idempotency_key, recipient);
+CREATE INDEX IF NOT EXISTS email_deliveries_status_attempt_idx
+  ON email_deliveries (status, next_attempt_at, created_at);
+CREATE INDEX IF NOT EXISTS email_deliveries_filters_idx
+  ON email_deliveries (module, event_type, status, created_at DESC);
+
+CREATE TABLE IF NOT EXISTS email_delivery_attempts (
+  id BIGSERIAL PRIMARY KEY,
+  delivery_id BIGINT NOT NULL REFERENCES email_deliveries(id) ON DELETE CASCADE,
+  attempt_number INTEGER NOT NULL,
+  status TEXT NOT NULL CHECK (status IN ('Queued', 'Sent', 'Failed')),
+  smtp_response TEXT,
+  error_message TEXT,
+  attempted_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+INSERT INTO email_templates (
+  module, event_key, template_key, template_name, subject_id, subject_en, body_id, body_en
+) VALUES
+  ('vehicle','submitted','vehicle_submitted','Vehicle Request Submitted',
+   'Request Kendaraan {{request_id}} berhasil dikirim','Vehicle Request {{request_id}} submitted',
+   '<table width="600" cellpadding="0" cellspacing="0" border="0" style="border-collapse:collapse;font-family:Arial,sans-serif"><tr><td style="padding:24px;border:1px solid #dfe3e8"><h1 style="margin:0 0 16px">IAI Request Center</h1><p>Request ID: <strong>{{request_id}}</strong></p><p>Status: <strong>{{current_status}}</strong></p><table width="100%" cellpadding="8" cellspacing="0" border="1" style="border-collapse:collapse;border-color:#dfe3e8"><tr><td>Nama pemohon</td><td>{{requester_name}}</td></tr><tr><td>Email</td><td>{{requester_email}}</td></tr><tr><td>Tujuan</td><td>{{destination}} {{destination_detail}}</td></tr><tr><td>Tanggal/Jam jemput</td><td>{{pickup_date}} {{pickup_time}}</td></tr><tr><td>Titik jemput</td><td>{{pickup_point}}</td></tr><tr><td>Keperluan</td><td>{{purpose}}</td></tr></table><p style="color:#667085;font-size:12px">Email ini dibuat otomatis oleh IAI Request Center. Jangan membalas email ini.</p></td></tr></table>',
+   '<table width="600" cellpadding="0" cellspacing="0" border="0" style="border-collapse:collapse;font-family:Arial,sans-serif"><tr><td style="padding:24px;border:1px solid #dfe3e8"><h1 style="margin:0 0 16px">IAI Request Center</h1><p>Request ID: <strong>{{request_id}}</strong></p><p>Status: <strong>{{current_status}}</strong></p><table width="100%" cellpadding="8" cellspacing="0" border="1" style="border-collapse:collapse;border-color:#dfe3e8"><tr><td>Requester name</td><td>{{requester_name}}</td></tr><tr><td>Email</td><td>{{requester_email}}</td></tr><tr><td>Destination</td><td>{{destination}} {{destination_detail}}</td></tr><tr><td>Pickup date/time</td><td>{{pickup_date}} {{pickup_time}}</td></tr><tr><td>Pickup point</td><td>{{pickup_point}}</td></tr><tr><td>Purpose</td><td>{{purpose}}</td></tr></table><p style="color:#667085;font-size:12px">This email was generated automatically by IAI Request Center. Please do not reply.</p></td></tr></table>'),
+  ('vehicle','available','vehicle_available','Vehicle Available',
+   'Request Kendaraan {{request_id}} tersedia','Vehicle Request {{request_id}} available',
+   '<h2>Request Kendaraan {{request_id}}</h2><p>Status: <strong>{{current_status}}</strong></p><p>Keputusan Admin Kendaraan: <strong>{{admin_decision}}</strong></p><p>Catatan Admin:</p><p>{{admin_notes}}</p>',
+   '<h2>Vehicle Request {{request_id}}</h2><p>Status: <strong>{{current_status}}</strong></p><p>Vehicle Admin Decision: <strong>{{admin_decision}}</strong></p><p>Admin Notes:</p><p>{{admin_notes}}</p>'),
+  ('vehicle','not_available','vehicle_not_available','Vehicle Not Available',
+   'Request Kendaraan {{request_id}} tidak tersedia','Vehicle Request {{request_id}} not available',
+   '<h2>Request Kendaraan {{request_id}}</h2><p>Status: <strong>{{current_status}}</strong></p><p>Keputusan Admin Kendaraan: <strong>{{admin_decision}}</strong></p><p>Catatan Admin:</p><p>{{admin_notes}}</p>',
+   '<h2>Vehicle Request {{request_id}}</h2><p>Status: <strong>{{current_status}}</strong></p><p>Vehicle Admin Decision: <strong>{{admin_decision}}</strong></p><p>Admin Notes:</p><p>{{admin_notes}}</p>'),
+  ('vehicle','approved','vehicle_approved','Vehicle Approved',
+   'Request Kendaraan {{request_id}} disetujui','Vehicle Request {{request_id}} approved',
+   '<h2>Request Kendaraan {{request_id}} disetujui</h2><p>Status: <strong>{{current_status}}</strong></p><p>Keputusan Plant Director: <strong>{{plant_director_decision}}</strong></p><p>Catatan:</p><p>{{plant_director_notes}}</p>',
+   '<h2>Vehicle Request {{request_id}} approved</h2><p>Status: <strong>{{current_status}}</strong></p><p>Plant Director Decision: <strong>{{plant_director_decision}}</strong></p><p>Notes:</p><p>{{plant_director_notes}}</p>'),
+  ('vehicle','rejected','vehicle_rejected','Vehicle Rejected',
+   'Request Kendaraan {{request_id}} ditolak','Vehicle Request {{request_id}} rejected',
+   '<h2>Request Kendaraan {{request_id}} ditolak</h2><p>Status: <strong>{{current_status}}</strong></p><p>Keputusan Plant Director: <strong>{{plant_director_decision}}</strong></p><p>Catatan:</p><p>{{plant_director_notes}}</p>',
+   '<h2>Vehicle Request {{request_id}} rejected</h2><p>Status: <strong>{{current_status}}</strong></p><p>Plant Director Decision: <strong>{{plant_director_decision}}</strong></p><p>Notes:</p><p>{{plant_director_notes}}</p>'),
+  ('meal','submitted','meal_submitted','Extra Meal Submitted',
+   'Request Extra Meal {{request_id}} berhasil dikirim','Extra Meal Request {{request_id}} submitted',
+   '<h2>IAI Request Center</h2><p>Request ID: <strong>{{request_id}}</strong></p><p>Status: <strong>{{current_status}}</strong></p><p>Pemohon: {{requester_name}}</p><p>Departemen: {{department}}</p><p>Periode: {{start_date}} - {{end_date}}</p><p>Kategori: {{meal_category}}</p><p>Jumlah: {{quantity}}</p><p>Tambahan: {{additional}}</p>',
+   '<h2>IAI Request Center</h2><p>Request ID: <strong>{{request_id}}</strong></p><p>Status: <strong>{{current_status}}</strong></p><p>Requester: {{requester_name}}</p><p>Department: {{department}}</p><p>Period: {{start_date}} - {{end_date}}</p><p>Category: {{meal_category}}</p><p>Quantity: {{quantity}}</p><p>Additional: {{additional}}</p>'),
+  ('meal','approved','meal_approved','Extra Meal Approved',
+   'Request Extra Meal {{request_id}} disetujui','Extra Meal Request {{request_id}} approved',
+   '<h2>Request Extra Meal {{request_id}} disetujui</h2><p>Status: <strong>{{current_status}}</strong></p>',
+   '<h2>Extra Meal Request {{request_id}} approved</h2><p>Status: <strong>{{current_status}}</strong></p>'),
+  ('meal','rejected','meal_rejected','Extra Meal Rejected',
+   'Request Extra Meal {{request_id}} ditolak','Extra Meal Request {{request_id}} rejected',
+   '<h2>Request Extra Meal {{request_id}} ditolak</h2><p>Status: <strong>{{current_status}}</strong></p>',
+   '<h2>Extra Meal Request {{request_id}} rejected</h2><p>Status: <strong>{{current_status}}</strong></p>'),
+  ('account','created','account_created','Account Created',
+   'Akun IAI Request Center Anda telah dibuat','Your IAI Request Center account was created',
+   '<h2>Halo {{display_name}}</h2><p>Akun Anda dengan email {{email}} telah dibuat. Status: {{account_status}}.</p>',
+   '<h2>Hello {{display_name}}</h2><p>Your account for {{email}} was created. Status: {{account_status}}.</p>'),
+  ('account','password_changed','password_changed','Password Changed',
+   'Password Anda telah diubah','Your password was changed',
+   '<h2>Password berhasil diubah</h2><p>{{display_name}}, password akun Anda berhasil diubah pada {{action_date}}. Jika Anda tidak melakukan perubahan ini, segera hubungi IT.</p>',
+   '<h2>Password changed successfully</h2><p>{{display_name}}, your password was changed on {{action_date}}. If you did not initiate this change, contact IT immediately.</p>'),
+  ('account','password_reset','password_reset','Password Reset',
+   'Password Anda telah direset oleh administrator','Your password was reset by an administrator',
+   '<h2>Password direset</h2><p>{{display_name}}, password Anda direset oleh administrator pada {{action_date}}. Silakan login dan ikuti proses wajib ganti password. Jika reset ini tidak diharapkan, hubungi IT.</p>',
+   '<h2>Password reset</h2><p>{{display_name}}, your password was reset by an administrator on {{action_date}}. Sign in and follow the required password-change process. If this reset was unexpected, contact IT.</p>'),
+  ('account','enabled','account_enabled','Account Enabled',
+   'Akun IAI Request Center Anda diaktifkan','Your IAI Request Center account was enabled',
+   '<h2>Akun diaktifkan</h2><p>Halo {{display_name}}, akun {{email}} telah diaktifkan pada {{action_date}}.</p>',
+   '<h2>Account enabled</h2><p>Hello {{display_name}}, account {{email}} was enabled on {{action_date}}.</p>'),
+  ('account','disabled','account_disabled','Account Disabled',
+   'Akun IAI Request Center Anda dinonaktifkan','Your IAI Request Center account was disabled',
+   '<h2>Akun dinonaktifkan</h2><p>Halo {{display_name}}, akun {{email}} telah dinonaktifkan pada {{action_date}}. Hubungi IT jika ini tidak diharapkan.</p>',
+   '<h2>Account disabled</h2><p>Hello {{display_name}}, account {{email}} was disabled on {{action_date}}. Contact IT if this was unexpected.</p>')
+ON CONFLICT (template_key) DO NOTHING;
+
 INSERT INTO admin_access (email, vehicle_admin, meal_admin, super_admin)
 VALUES
   ('riyan.sugara@ineos.com', TRUE, TRUE, TRUE),

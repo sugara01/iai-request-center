@@ -1,6 +1,6 @@
 import { useEffect, useState } from 'react';
 import { NavLink, Outlet, useLocation } from 'react-router-dom';
-import { Bell, BookOpenCheck, CarFront, Check, ChevronDown, ChevronRight, ClipboardList, Gauge, Inbox as InboxIcon, KeyRound, Languages, LogOut, Presentation, SquarePen, UserRound, Users, Workflow } from 'lucide-react';
+import { Bell, BookOpenCheck, CarFront, Check, ChevronDown, ChevronRight, ClipboardList, Gauge, Inbox as InboxIcon, KeyRound, Languages, LogOut, Mail, Presentation, SquarePen, UserRound, Users, Workflow } from 'lucide-react';
 import { useQueryClient } from '@tanstack/react-query';
 import { useNavigate } from 'react-router-dom';
 import { Sidebar, SidebarContent, SidebarGroup, SidebarGroupContent, SidebarGroupLabel, SidebarHeader, SidebarMenu, SidebarMenuButton, SidebarMenuItem, SidebarProvider, SidebarTrigger } from '@/components/ui/sidebar';
@@ -99,6 +99,7 @@ export default function Layout() {
     ...(showMealAdmin ? [{ to: '/admin-meal', label: t('Admin Extra Meal'), icon: ClipboardList, count: notificationCounts.meal }] : []),
     ...(showVehicleAdmin || showMealAdmin ? [{ to: '/panduan-power-automate', label: t('Workflow Request'), icon: Workflow }] : []),
     ...(!demoRole && (isITAdmin || isSuperAdmin) ? [{ to: '/kelola-pengguna', label: t('Kelola Pengguna'), icon: Users }] : []),
+    ...(!demoRole && (isITAdmin || isSuperAdmin) ? [{ to: '/smtp-email', label: t('SMTP & Email'), icon: Mail }] : []),
   ];
   const inboxLinks = [
     ...(canSeeApprovalQueue ? [{ to: '/inbox/approvals', label: t('Pending Approvals'), icon: InboxIcon, count: inboxApprovals.length }] : []),
@@ -120,7 +121,8 @@ export default function Layout() {
       location.pathname.startsWith('/admin-kendaraan') ||
       location.pathname.startsWith('/admin-meal') ||
       location.pathname.startsWith('/panduan-power-automate') ||
-      location.pathname.startsWith('/kelola-pengguna')
+      location.pathname.startsWith('/kelola-pengguna') ||
+      location.pathname.startsWith('/smtp-email')
     ) {
       section = 'administration';
     }
