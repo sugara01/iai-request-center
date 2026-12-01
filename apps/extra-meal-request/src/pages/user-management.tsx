@@ -1,4 +1,4 @@
-import { useMemo, useState, type ChangeEvent, type FormEvent, type ReactNode } from 'react';
+import { useEffect, useMemo, useState, type ChangeEvent, type FormEvent, type ReactNode } from 'react';
 import { KeyRound, Pencil, RefreshCw, Save, Search, Upload, UserCheck, UserPlus, UserRoundX } from 'lucide-react';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { toast } from 'sonner';
@@ -9,6 +9,7 @@ import { Input } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
 import { Skeleton } from '@/components/ui/skeleton';
 import { Switch } from '@/components/ui/switch';
+import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select';
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@/components/ui/table';
 import { apiRequest } from '@/lib/api';
 import { useLanguage } from '@/lib/localization';
@@ -69,6 +70,8 @@ export default function UserManagementPage() {
   const [form, setForm] = useState<UserForm>(emptyForm);
   const [editingId, setEditingId] = useState<number>();
   const [search, setSearch] = useState('');
+  const [page, setPage] = useState(1);
+  const [pageSize, setPageSize] = useState(10);
   const usersQuery = useQuery({
     queryKey: ['users'],
     queryFn: () => apiRequest<ManagedUser[]>('/users'),
@@ -82,6 +85,17 @@ export default function UserManagementPage() {
         .some((value) => value.toLowerCase().includes(needle)),
     );
   }, [users, search]);
+
+  const pageCount = Math.max(1, Math.ceil(visibleUsers.length / pageSize));
+  const pagedUsers = visibleUsers.slice((page - 1) * pageSize, page * pageSize);
+
+  useEffect(() => {
+    setPage(1);
+  }, [search, pageSize]);
+
+  useEffect(() => {
+    if (page > pageCount) setPage(pageCount);
+  }, [page, pageCount]);
 
   const saveUser = useMutation({
     mutationFn: (payload: UserForm) => apiRequest<ManagedUser>(
@@ -290,8 +304,9 @@ export default function UserManagementPage() {
             ) : usersQuery.isError ? (
               <p className="text-sm text-destructive">{getErrorMessage(usersQuery.error, t('Gagal memuat pengguna.'))}</p>
             ) : (
-              <div className="overflow-x-auto">
-                <Table>
+              <div>
+                <div className="overflow-x-auto">
+                  <Table>
                   <TableHeader>
                     <TableRow>
                       <TableHead>{t('Pengguna')}</TableHead>
@@ -302,7 +317,7 @@ export default function UserManagementPage() {
                     </TableRow>
                   </TableHeader>
                   <TableBody>
-                    {visibleUsers.map((user) => (
+                    {pagedUsers.map((user) => (
                       <TableRow key={user.id}>
                         <TableCell className="min-w-52">
                           <div className="font-medium">{user.displayName}</div>
@@ -346,7 +361,38 @@ export default function UserManagementPage() {
                     ))}
                     {visibleUsers.length === 0 && <TableRow><TableCell colSpan={5} className="py-8 text-center text-muted-foreground">{t('Tidak ada pengguna yang cocok.')}</TableCell></TableRow>}
                   </TableBody>
-                </Table>
+                  </Table>
+                </div>
+                <div className="mt-4 flex flex-wrap items-center justify-between gap-3 border-t pt-4">
+                  <p className="text-sm text-muted-foreground">
+                    {visibleUsers.length === 0
+                      ? t('0 pengguna')
+                      : t('Menampilkan {{start}}–{{end}} dari {{total}} pengguna', {
+                        start: (page - 1) * pageSize + 1,
+                        end: Math.min(page * pageSize, visibleUsers.length),
+                        total: visibleUsers.length,
+                      })}
+                  </p>
+                  <div className="flex items-center gap-2">
+                    <Select value={String(pageSize)} onValueChange={(value: string) => setPageSize(Number(value))}>
+                      <SelectTrigger className="w-36" aria-label={t('Pengguna per halaman')}>
+                        <SelectValue />
+                      </SelectTrigger>
+                      <SelectContent>
+                        {[10, 25, 50, 100].map((size: number) => (
+                          <SelectItem key={size} value={String(size)}>{size} {t('pengguna')}</SelectItem>
+                        ))}
+                      </SelectContent>
+                    </Select>
+                    <Button variant="outline" size="sm" disabled={page === 1} onClick={() => setPage((current: number) => current - 1)}>
+                      {t('Sebelumnya')}
+                    </Button>
+                    <span className="text-sm">{page} / {pageCount}</span>
+                    <Button variant="outline" size="sm" disabled={page === pageCount} onClick={() => setPage((current: number) => current + 1)}>
+                      {t('Berikutnya')}
+                    </Button>
+                  </div>
+                </div>
               </div>
             )}
           </CardContent>
