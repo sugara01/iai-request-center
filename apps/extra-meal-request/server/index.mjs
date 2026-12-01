@@ -31,6 +31,7 @@ import {
 } from './email.mjs';
 
 const { Pool } = pg;
+const host = process.env.API_HOST ?? '127.0.0.1';
 const port = Number(process.env.API_PORT ?? 3001);
 const validUserRoles = new Set(['User', 'ITAdmin', 'SuperAdmin']);
 const managedUserColumns = `id, username, email, display_name, department, job_title,
@@ -1914,8 +1915,8 @@ emailWorker.unref();
 processEmailQueue(pool).catch((error) => {
   console.error('Email queue processing failed:', error instanceof Error ? error.message : 'Unknown error');
 });
-createServer(app).listen(port, '127.0.0.1', () => {
-  console.log(`IAI Request Center API listening on http://localhost:${port}`);
+createServer(app).listen(port, host, () => {
+  console.log(`IAI Request Center API listening on http://${host}:${port}`);
 });
 
 process.on('SIGINT', async () => {
