@@ -253,6 +253,31 @@ CREATE INDEX IF NOT EXISTS email_deliveries_status_attempt_idx
 CREATE INDEX IF NOT EXISTS email_deliveries_filters_idx
   ON email_deliveries (module, event_type, status, created_at DESC);
 
+ALTER TABLE email_deliveries ADD COLUMN IF NOT EXISTS resolution_warning TEXT;
+
+CREATE TABLE IF NOT EXISTS email_recipient_rules (
+  id BIGSERIAL PRIMARY KEY,
+  module TEXT NOT NULL UNIQUE CHECK (module IN ('vehicle', 'meal')),
+  enabled BOOLEAN NOT NULL DEFAULT FALSE,
+  include_requester_manager BOOLEAN NOT NULL DEFAULT FALSE,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  created_by TEXT,
+  updated_by TEXT
+);
+
+CREATE TABLE IF NOT EXISTS email_recipient_rule_users (
+  rule_id BIGINT NOT NULL REFERENCES email_recipient_rules(id) ON DELETE CASCADE,
+  user_id BIGINT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  created_by TEXT,
+  PRIMARY KEY (rule_id, user_id)
+);
+
+INSERT INTO email_recipient_rules (module, enabled, include_requester_manager)
+VALUES ('vehicle', FALSE, FALSE), ('meal', FALSE, FALSE)
+ON CONFLICT (module) DO NOTHING;
+
 CREATE TABLE IF NOT EXISTS email_delivery_attempts (
   id BIGSERIAL PRIMARY KEY,
   delivery_id BIGINT NOT NULL REFERENCES email_deliveries(id) ON DELETE CASCADE,

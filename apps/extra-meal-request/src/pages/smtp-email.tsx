@@ -17,6 +17,9 @@ import { apiRequest } from '@/lib/api';
 import { useLanguage } from '@/lib/localization';
 import {
   useEmailTemplates,
+  useRecipientRules,
+  useRecipientUserSearch,
+  useSaveRecipientRule,
   useSaveEmailTemplate,
   useSaveSmtpSettings,
   useSendTestEmail,
@@ -25,6 +28,7 @@ import {
   type EmailAuditItem,
   type EmailTemplate,
   type SmtpSettings,
+  type RecipientRule,
 } from '@/hooks/use-smtp-email';
 
 const statusLabels = {
@@ -50,6 +54,7 @@ export default function SmtpEmailPage() {
   const { language, t } = useLanguage();
   const smtp = useSmtpSettings();
   const templates = useEmailTemplates();
+  const recipientRules = useRecipientRules();
 
   return (
     <div className="p-6 lg:p-8">
@@ -61,10 +66,16 @@ export default function SmtpEmailPage() {
         <TabsList>
           <TabsTrigger value="smtp">{t('Konfigurasi SMTP')}</TabsTrigger>
           <TabsTrigger value="templates">{t('Template Email')}</TabsTrigger>
+          <TabsTrigger value="recipients">{t('Penerima Email')}</TabsTrigger>
           <TabsTrigger value="audit">{t('Audit Email')}</TabsTrigger>
         </TabsList>
         <TabsContent value="smtp" className="mt-4">
           <SmtpConfiguration data={smtp.data} loading={smtp.isPending} />
+        </TabsContent>
+        <TabsContent value="recipients" className="mt-4">
+          {recipientRules.isPending ? <p className="text-sm text-muted-foreground">{t('Memuat penerima email...')}</p> : (
+            <EmailRecipients rules={recipientRules.data ?? []} />
+          )}
         </TabsContent>
         <TabsContent value="templates" className="mt-4">
           {templates.isPending ? <p className="text-sm text-muted-foreground">{t('Memuat template...')}</p> : (
@@ -167,6 +178,123 @@ function SmtpConfiguration({ data, loading }: { data: SmtpSettings | undefined; 
   );
 }
 
+function EmailRecipients({ rules }: { rules: RecipientRule[] }) {
+  const { t } = useLanguage();
+  return (
+    <div className="grid gap-6 lg:grid-cols-2">
+      {(['vehicle', 'meal'] as const).map((module) => (
+        <RecipientRuleCard
+          key={module}
+          module={module}
+          rule={rules.find((item) => item.module === module)}
+        />
+      ))}
+    </div>
+  );
+}
+
+function RecipientRuleCard({ module, rule }: { module: 'vehicle' | 'meal'; rule: RecipientRule | undefined }) {
+  const { t } = useLanguage();
+  const save = useSaveRecipientRule();
+  const [enabled, setEnabled] = useState(rule?.enabled ?? false);
+  const [includeManager, setIncludeManager] = useState(rule?.includeRequesterManager ?? false);
+  const [search, setSearch] = useState('');
+  const [selectedIds, setSelectedIds] = useState<number[]>(rule?.fixedRecipients.map((recipient) => recipient.id) ?? []);
+  const searchQuery = useRecipientUserSearch(search);
+  const title = module === 'vehicle' ? t('Request Kendaraan') : t('Request Extra Meal');
+  const disabledRecipients = rule?.fixedRecipients.filter((recipient) => !recipient.isActive) ?? [];
+
+  return (
+    <Card>
+      <CardHeader>
+        <div className="flex items-center justify-between gap-3">
+          <CardTitle>{title}</CardTitle>
+          <div className="flex items-center gap-2">
+            <Switch checked={enabled} onCheckedChange={setEnabled} aria-label={t('Aktifkan Pengiriman CC')} />
+            <Label>{t('Aktifkan Pengiriman CC')}</Label>
+          </div>
+        </div>
+      </CardHeader>
+      <CardContent className="space-y-4">
+        {disabledRecipients.length > 0 && (
+          <div className="rounded-md border border-amber-300 bg-amber-50 p-3 text-sm text-amber-900">
+            {t('Beberapa penerima CC telah dinonaktifkan dan tidak akan digunakan dalam pengiriman berikutnya.')}
+          </div>
+        )}
+        <div className="space-y-2">
+          <Label>{t('Penerima CC Tetap')}</Label>
+          {rule?.fixedRecipients.length ? (
+            <div className="flex flex-wrap gap-2">
+              {rule.fixedRecipients.map((recipient) => selectedIds.includes(recipient.id) && (
+                <div key={recipient.id} className="flex items-center gap-2 rounded-md border px-2 py-1 text-xs">
+                  <span>{recipient.displayName} · {recipient.email}{!recipient.isActive ? ` · ${t('Nonaktif')}` : ''}</span>
+                  <button
+                    type="button"
+                    className="text-muted-foreground hover:text-foreground"
+                    aria-label={`${t('Hapus')} ${recipient.email}`}
+                    onClick={() => setSelectedIds((current) => current.filter((id) => id !== recipient.id))}
+                  >
+                    ×
+                  </button>
+                </div>
+              ))}
+            </div>
+          ) : null}
+          <Input value={search} onChange={(event) => setSearch(event.target.value)} placeholder={t('Cari nama, username, email, atau departemen')} />
+          <div className="max-h-48 overflow-y-auto rounded-md border">
+            {(searchQuery.data ?? []).map((recipient) => (
+              <label key={recipient.id} className="flex cursor-pointer items-start gap-3 border-b px-3 py-2 last:border-b-0">
+                <input
+                  type="checkbox"
+                  className="mt-1"
+                  checked={selectedIds.includes(recipient.id)}
+                  onChange={(event) => setSelectedIds((current) => event.target.checked
+                    ? [...current, recipient.id]
+                    : current.filter((id) => id !== recipient.id))}
+                />
+                <span>
+                  <span className="block text-sm font-medium">{recipient.displayName}</span>
+                  <span className="block text-xs text-muted-foreground">{recipient.email}{recipient.department ? ` · ${recipient.department}` : ''}</span>
+                </span>
+              </label>
+            ))}
+            {!searchQuery.isPending && !(searchQuery.data ?? []).length && (
+              <p className="p-3 text-sm text-muted-foreground">{t('Tidak ada pengguna aktif yang cocok.')}</p>
+            )}
+          </div>
+          {!selectedIds.length && (
+            <p className="text-sm text-muted-foreground">{t('Belum ada penerima CC yang dikonfigurasi')}</p>
+          )}
+        </div>
+        {module === 'vehicle' && (
+          <div className="flex items-center gap-2">
+            <Switch checked={includeManager} onCheckedChange={setIncludeManager} />
+            <Label>{t('Sertakan Manager Requester')}</Label>
+          </div>
+        )}
+        <Button
+          disabled={save.isPending}
+          onClick={async () => {
+            try {
+              await save.mutateAsync({
+                module,
+                enabled,
+                includeRequesterManager: includeManager,
+                fixedUserIds: selectedIds,
+              });
+              toast.success(t('Konfigurasi penerima email disimpan.'));
+            } catch (error) {
+              toast.error(error instanceof Error ? error.message : t('Konfigurasi penerima email gagal disimpan.'));
+            }
+          }}
+        >
+          <Save />{save.isPending ? t('Menyimpan...') : t('Simpan')}
+        </Button>
+      </CardContent>
+    </Card>
+  );
+}
+
 const placeholdersByModule: Record<EmailTemplate['module'], string[]> = {
   vehicle: ['request_id','requester_name','requester_email','current_status','created_date','updated_date','action_date','application_name','destination','destination_detail','pickup_date','pickup_time','pickup_point','purpose','admin_decision','admin_notes','plant_director_decision','plant_director_notes'],
   meal: ['request_id','requester_name','requester_email','current_status','created_date','updated_date','action_date','application_name','service_date','department','start_date','end_date','duration_hours','meal_category','quantity','additional'],
@@ -228,7 +356,7 @@ function EmailAudit() {
   const queryClient = useQueryClient();
   const [filters, setFilters] = useState({ search: '', status: '', module: '', recipient: '', requestId: '', dateFrom: '', dateTo: '' });
   const [page, setPage] = useState(1);
-  const [detail, setDetail] = useState<(EmailAuditItem & { attempts?: unknown[]; smtp_response?: string }) | null>(null);
+  const [detail, setDetail] = useState<(EmailAuditItem & { attempts?: unknown[]; smtp_response?: string; resolution_warning?: string | null }) | null>(null);
   const [retryId, setRetryId] = useState<number | null>(null);
   const query = useQuery({
     queryKey: ['email-audit', page, filters],
@@ -239,7 +367,7 @@ function EmailAudit() {
     },
   });
   const openDetail = async (id: number) => {
-    try { setDetail(await apiRequest<(EmailAuditItem & { attempts?: unknown[]; smtp_response?: string })>(`/email/audit/${id}`)); }
+    try { setDetail(await apiRequest<(EmailAuditItem & { attempts?: unknown[]; smtp_response?: string; resolution_warning?: string | null })>(`/email/audit/${id}`)); }
     catch (error) { toast.error(error instanceof Error ? error.message : t('Detail audit gagal dimuat.')); }
   };
   const clear = () => { setFilters({ search: '', status: '', module: '', recipient: '', requestId: '', dateFrom: '', dateTo: '' }); setPage(1); };
@@ -286,7 +414,7 @@ function EmailAudit() {
       <Dialog open={Boolean(detail)} onOpenChange={(open) => { if (!open) setDetail(null); }}>
         <DialogContent className="max-w-2xl">
           <DialogHeader><DialogTitle>{t('Detail Audit Email')}</DialogTitle><DialogDescription>{detail?.subject}</DialogDescription></DialogHeader>
-          {detail && <div className="grid gap-2 text-sm md:grid-cols-2"><p><strong>{t('Tanggal/Waktu')}:</strong> {new Date(detail.created_at).toLocaleString()}</p><p><strong>{t('Event')}:</strong> {detail.event_type}</p><p><strong>{t('Modul')}:</strong> {detail.module}</p><p><strong>{t('ID Request')}:</strong> {detail.related_request_id ?? '-'}</p><p><strong>{t('Penerima')}:</strong> {detail.recipient}</p><p><strong>{t('Status')}:</strong> {detail.status}</p><p><strong>{t('Percobaan')}:</strong> {detail.attempt_count}</p><p><strong>Template:</strong> {detail.template_key}</p><p><strong>{t('Pesan Kesalahan')}:</strong> {detail.error_message ?? '-'}</p></div>}
+          {detail && <div className="grid gap-2 text-sm md:grid-cols-2"><p><strong>{t('Tanggal/Waktu')}:</strong> {new Date(detail.created_at).toLocaleString()}</p><p><strong>{t('Event')}:</strong> {detail.event_type}</p><p><strong>{t('Modul')}:</strong> {detail.module}</p><p><strong>{t('ID Request')}:</strong> {detail.related_request_id ?? '-'}</p><p><strong>{t('Penerima')}:</strong> {detail.recipient}</p><p><strong>CC:</strong> {detail.cc?.length ? detail.cc.join(', ') : '-'}</p><p><strong>{t('Status')}:</strong> {detail.status}</p><p><strong>{t('Percobaan')}:</strong> {detail.attempt_count}</p><p><strong>Template:</strong> {detail.template_key}</p><p><strong>{t('Pesan Kesalahan')}:</strong> {detail.error_message ?? '-'}</p><p><strong>{t('Peringatan Resolusi')}:</strong> {detail.resolution_warning ?? '-'}</p></div>}
           <DialogFooter><Button variant="outline" onClick={() => setDetail(null)}>{t('Tutup')}</Button></DialogFooter>
         </DialogContent>
       </Dialog>

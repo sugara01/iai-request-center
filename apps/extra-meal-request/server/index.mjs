@@ -227,6 +227,154 @@ app.post('/api/email/test', async (req, res) => {
   }
 });
 
+app.get('/api/email/recipient-rules', async (req, res) => {
+  await requireUserAdmin(req);
+  const { rows: rules } = await pool.query(
+    `SELECT r.id, r.module, r.enabled, r.include_requester_manager,
+            r.updated_at, r.updated_by
+     FROM email_recipient_rules r
+     WHERE r.module IN ('vehicle','meal')
+     ORDER BY r.module`,
+  );
+  const ruleIds = rules.map((rule) => rule.id);
+  const { rows: recipients } = ruleIds.length
+    ? await pool.query(
+        `SELECT ru.rule_id, u.id, u.username, u.email, u.display_name, u.department, u.is_active
+         FROM email_recipient_rule_users ru
+         JOIN users u ON u.id = ru.user_id
+         WHERE ru.rule_id = ANY($1::BIGINT[])
+         ORDER BY LOWER(u.display_name), LOWER(u.email)`,
+        [ruleIds],
+      )
+    : { rows: [] };
+  res.json(rules.map((rule) => ({
+    module: rule.module,
+    enabled: rule.enabled,
+    includeRequesterManager: rule.include_requester_manager,
+    updatedAt: rule.updated_at,
+    updatedBy: rule.updated_by,
+    fixedRecipients: recipients
+      .filter((recipient) => Number(recipient.rule_id) === Number(rule.id))
+      .map((recipient) => ({
+        id: Number(recipient.id),
+        username: recipient.username,
+        email: recipient.email,
+        displayName: recipient.display_name,
+        department: recipient.department,
+        isActive: recipient.is_active,
+      })),
+  })));
+});
+
+app.get('/api/email/recipient-users/search', async (req, res) => {
+  await requireUserAdmin(req);
+  const search = String(req.query.q ?? '').trim();
+  const conditions = ['u.is_active = TRUE'];
+  const values = [];
+  if (search) {
+    values.push(`%${search.toLowerCase()}%`);
+    conditions.push(`(
+      LOWER(u.display_name) LIKE $1
+      OR LOWER(u.username) LIKE $1
+      OR LOWER(u.email) LIKE $1
+      OR LOWER(COALESCE(u.department,'')) LIKE $1
+    )`);
+  }
+  const { rows } = await pool.query(
+    `SELECT u.id, u.username, u.email, u.display_name, u.department, u.is_active
+     FROM users u
+     WHERE ${conditions.join(' AND ')}
+     ORDER BY LOWER(u.display_name), LOWER(u.email)
+     LIMIT 50`,
+    values,
+  );
+  res.json(rows.map((row) => ({
+    id: Number(row.id),
+    username: row.username,
+    email: row.email,
+    displayName: row.display_name,
+    department: row.department,
+    isActive: row.is_active,
+  })));
+});
+
+app.put('/api/email/recipient-rules/:module', async (req, res) => {
+  await requireUserAdmin(req);
+  const module = String(req.params.module);
+  if (!['vehicle', 'meal'].includes(module)) throw new HttpError(400, 'Unsupported recipient rule module.');
+  const enabled = requireBoolean(req.body?.enabled, 'enabled');
+  const includeRequesterManager = module === 'vehicle'
+    ? requireBoolean(req.body?.includeRequesterManager ?? false, 'includeRequesterManager')
+    : false;
+  const fixedUserIds = Array.isArray(req.body?.fixedUserIds)
+    ? [...new Set(req.body.fixedUserIds.map(Number).filter((id) => Number.isSafeInteger(id) && id > 0))]
+    : [];
+  const existingRule = await pool.query(
+    'SELECT id FROM email_recipient_rules WHERE module = $1',
+    [module],
+  );
+  const existingRuleId = existingRule.rows[0]?.id;
+  const existingLinks = existingRuleId
+    ? await pool.query(
+        'SELECT user_id FROM email_recipient_rule_users WHERE rule_id = $1',
+        [existingRuleId],
+      )
+    : { rows: [] };
+  const existingIds = new Set(existingLinks.rows.map((row) => Number(row.user_id)));
+  const { rows: selectedUsers } = fixedUserIds.length
+    ? await pool.query(
+        'SELECT id, is_active FROM users WHERE id = ANY($1::BIGINT[])',
+        [fixedUserIds],
+      )
+    : { rows: [] };
+  const selectedById = new Map(selectedUsers.map((row) => [Number(row.id), Boolean(row.is_active)]));
+  for (const userId of fixedUserIds) {
+    if (!selectedById.has(userId)) throw new HttpError(400, 'One or more selected recipient users do not exist.');
+    if (!selectedById.get(userId) && !existingIds.has(userId)) {
+      throw new HttpError(400, 'Disabled users cannot be newly selected as email recipients.');
+    }
+  }
+  const activeIds = fixedUserIds.filter((userId) => selectedById.get(userId) || existingIds.has(userId));
+  const client = await pool.connect();
+  try {
+    await client.query('BEGIN');
+    const { rows } = await client.query(
+      `INSERT INTO email_recipient_rules
+         (module, enabled, include_requester_manager, created_by, updated_by)
+       VALUES ($1,$2,$3,$4,$4)
+       ON CONFLICT (module) DO UPDATE SET
+         enabled = EXCLUDED.enabled,
+         include_requester_manager = EXCLUDED.include_requester_manager,
+         updated_at = NOW(),
+         updated_by = EXCLUDED.updated_by
+       RETURNING id`,
+      [module, enabled, includeRequesterManager, req.user.email],
+    );
+    const ruleId = rows[0].id;
+    await client.query('DELETE FROM email_recipient_rule_users WHERE rule_id = $1', [ruleId]);
+    for (const userId of activeIds) {
+      await client.query(
+        `INSERT INTO email_recipient_rule_users (rule_id, user_id, created_by)
+         VALUES ($1,$2,$3)
+         ON CONFLICT (rule_id,user_id) DO NOTHING`,
+        [ruleId, userId, req.user.email],
+      );
+    }
+    await client.query('COMMIT');
+  } catch (error) {
+    await client.query('ROLLBACK');
+    throw error;
+  } finally {
+    client.release();
+  }
+  await writeAudit(req.user.email, 'email_recipient_rule', module, 'update', {
+    enabled,
+    includeRequesterManager,
+    fixedUserCount: activeIds.length,
+  });
+  res.json({ module, enabled, includeRequesterManager, fixedUserIds: activeIds });
+});
+
 app.get('/api/email/templates', async (req, res) => {
   await requireUserAdmin(req);
   const { rows } = await pool.query(

@@ -52,6 +52,24 @@ export type EmailAuditItem = {
   created_at: string;
 };
 
+export type RecipientUser = {
+  id: number;
+  username: string;
+  email: string;
+  displayName: string;
+  department: string | null;
+  isActive: boolean;
+};
+
+export type RecipientRule = {
+  module: 'vehicle' | 'meal';
+  enabled: boolean;
+  includeRequesterManager: boolean;
+  updatedAt: string;
+  updatedBy: string | null;
+  fixedRecipients: RecipientUser[];
+};
+
 export function useSmtpSettings() {
   return useQuery({
     queryKey: ['email-smtp'],
@@ -97,5 +115,37 @@ export function useSendTestEmail() {
   return useMutation({
     mutationFn: (body: { recipient: string; language: 'id' | 'en' }) =>
       apiRequest<{ success: boolean }>('/email/test', { method: 'POST', body: JSON.stringify(body) }),
+  });
+}
+
+export function useRecipientRules() {
+  return useQuery({
+    queryKey: ['email-recipient-rules'],
+    queryFn: () => apiRequest<RecipientRule[]>('/email/recipient-rules'),
+  });
+}
+
+export function useRecipientUserSearch(query: string) {
+  return useQuery({
+    queryKey: ['email-recipient-users', query],
+    queryFn: () => apiRequest<RecipientUser[]>(
+      `/email/recipient-users/search?q=${encodeURIComponent(query)}`,
+    ),
+  });
+}
+
+export function useSaveRecipientRule() {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: ({ module, enabled, includeRequesterManager, fixedUserIds }: {
+      module: 'vehicle' | 'meal';
+      enabled: boolean;
+      includeRequesterManager: boolean;
+      fixedUserIds: number[];
+    }) => apiRequest<Record<string, unknown>>(`/email/recipient-rules/${module}`, {
+      method: 'PUT',
+      body: JSON.stringify({ enabled, includeRequesterManager, fixedUserIds }),
+    }),
+    onSuccess: () => queryClient.invalidateQueries({ queryKey: ['email-recipient-rules'] }),
   });
 }

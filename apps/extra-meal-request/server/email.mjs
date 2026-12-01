@@ -202,6 +202,64 @@ export async function sendTestEmail(pool, recipient, language = 'id') {
   return { success: true, messageId: String(result.messageId ?? '') };
 }
 
+export async function resolveCcRecipients(pool, { module, toRecipient }, values = {}) {
+  if (!['vehicle', 'meal'].includes(module)) return { cc: [], warning: null };
+  const { rows: rules } = await pool.query(
+    `SELECT r.*
+     FROM email_recipient_rules r
+     WHERE r.module = $1`,
+    [module],
+  );
+  const rule = rules[0];
+  if (!rule?.enabled) return { cc: [], warning: null };
+
+  const cc = new Set();
+  const { rows: fixedUsers } = await pool.query(
+    `SELECT u.email
+     FROM email_recipient_rule_users ru
+     JOIN users u ON u.id = ru.user_id
+     WHERE ru.rule_id = $1 AND u.is_active = TRUE
+     ORDER BY LOWER(u.email)`,
+    [rule.id],
+  );
+  for (const row of fixedUsers) {
+    try {
+      cc.add(requireEmailAddress(row.email, 'CC recipient'));
+    } catch {
+      // Invalid or stale user addresses are ignored.
+    }
+  }
+
+  let warning = null;
+  if (module === 'vehicle' && rule.include_requester_manager) {
+    const requesterEmail = String(values.requester_email ?? '').trim();
+    if (requesterEmail) {
+      const { rows: requesters } = await pool.query(
+        `SELECT requester_manager_email
+         FROM users
+         WHERE LOWER(email) = LOWER($1) AND is_active = TRUE`,
+        [requesterEmail],
+      );
+      const managerEmail = requesters[0]?.requester_manager_email;
+      if (!String(managerEmail ?? '').trim()) {
+        warning = 'Requester manager email is missing.';
+      } else {
+        try {
+          cc.add(requireEmailAddress(managerEmail, 'Requester manager'));
+        } catch {
+          warning = 'Requester manager email is invalid.';
+        }
+      }
+    } else {
+      warning = 'Requester email is unavailable.';
+    }
+  }
+
+  const normalizedTo = String(toRecipient ?? '').trim().toLowerCase();
+  cc.delete(normalizedTo);
+  return { cc: [...cc], warning };
+}
+
 export async function enqueueEmail(pool, {
   eventType,
   module,
@@ -214,6 +272,12 @@ export async function enqueueEmail(pool, {
   createdBy,
 }) {
   const normalizedRecipient = requireEmailAddress(recipient, 'Recipient');
+  const routing = await resolveCcRecipients(pool, {
+    module,
+    toRecipient: normalizedRecipient,
+  }, values);
+  const cc = routing.cc;
+  const resolutionWarning = routing.warning;
   const { rows } = await pool.query(
     'SELECT * FROM email_templates WHERE template_key = $1 AND is_active = TRUE',
     [templateKey],
@@ -225,13 +289,13 @@ export async function enqueueEmail(pool, {
   const { rows: inserted } = await pool.query(
     `INSERT INTO email_deliveries (
        event_type, module, related_request_id, recipient, subject, template_key,
-       status, idempotency_key, rendered_html, created_by
-     ) VALUES ($1,$2,$3,$4,$5,$6,'Queued',$7,$8,$9)
+       status, idempotency_key, rendered_html, created_by, cc, resolution_warning
+     ) VALUES ($1,$2,$3,$4,$5,$6,'Queued',$7,$8,$9,$10::TEXT[],$11)
      ON CONFLICT (idempotency_key, recipient) DO NOTHING
      RETURNING id`,
     [
       eventType, module, relatedRequestId ?? null, normalizedRecipient, rendered.subject,
-      templateKey, fullIdempotencyKey, rendered.html, createdBy ?? null,
+      templateKey, fullIdempotencyKey, rendered.html, createdBy ?? null, cc, resolutionWarning,
     ],
   );
   return inserted[0] ?? null;
