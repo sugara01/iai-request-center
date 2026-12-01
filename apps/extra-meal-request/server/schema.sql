@@ -18,6 +18,8 @@ CREATE TABLE IF NOT EXISTS users (
   display_name TEXT NOT NULL,
   department TEXT,
   job_title TEXT,
+  requester_manager TEXT,
+  requester_manager_email TEXT,
   password_hash TEXT NOT NULL,
   is_active BOOLEAN NOT NULL DEFAULT TRUE,
   must_change_password BOOLEAN NOT NULL DEFAULT TRUE,
@@ -35,6 +37,8 @@ CREATE TABLE IF NOT EXISTS users (
 
 ALTER TABLE users ADD COLUMN IF NOT EXISTS password_changed_at TIMESTAMPTZ;
 ALTER TABLE users ADD COLUMN IF NOT EXISTS login_count INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE users ADD COLUMN IF NOT EXISTS requester_manager VARCHAR(200);
+ALTER TABLE users ADD COLUMN IF NOT EXISTS requester_manager_email VARCHAR(254);
 
 CREATE UNIQUE INDEX IF NOT EXISTS users_username_lower_idx
   ON users (LOWER(username));

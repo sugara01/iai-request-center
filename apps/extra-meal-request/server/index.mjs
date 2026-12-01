@@ -34,6 +34,7 @@ const { Pool } = pg;
 const port = Number(process.env.API_PORT ?? 3001);
 const validUserRoles = new Set(['User', 'ITAdmin', 'SuperAdmin']);
 const managedUserColumns = `id, username, email, display_name, department, job_title,
+  requester_manager, requester_manager_email,
   is_active, must_change_password, role, vehicle_admin, meal_admin, approver_doa,
   created_at, updated_at, last_login`;
 const pool = new Pool({
@@ -493,7 +494,8 @@ app.post('/api/notifications/delete-selected', async (req, res) => {
 
 app.get('/api/profile', async (req, res) => {
   const { rows } = await pool.query(
-    `SELECT username, email, display_name, department, job_title, role,
+    `SELECT username, email, display_name, department, job_title,
+            requester_manager, requester_manager_email, role,
             vehicle_admin, meal_admin, approver_doa, is_active, must_change_password,
             created_at, last_login, password_changed_at, login_count
      FROM users WHERE id = $1`,
@@ -509,7 +511,8 @@ app.patch('/api/profile', async (req, res) => {
   const { rows } = await pool.query(
     `UPDATE users SET display_name = $2, department = $3, job_title = $4, updated_at = NOW()
      WHERE id = $1
-     RETURNING username, email, display_name, department, job_title, role,
+     RETURNING username, email, display_name, department, job_title,
+               requester_manager, requester_manager_email, role,
                vehicle_admin, meal_admin, approver_doa, is_active, must_change_password,
                created_at, last_login, password_changed_at, login_count`,
     [req.user.id, displayName, department, jobTitle],
@@ -575,18 +578,24 @@ app.post('/api/users', async (req, res) => {
   const passwordHash = await hashPassword(DEFAULT_USER_PASSWORD);
   const { rows } = await queryUserWrite(
     `INSERT INTO users (
-       username, email, display_name, department, job_title, password_hash,
+       username, email, display_name, department, job_title,
+       requester_manager, requester_manager_email, password_hash,
        is_active, must_change_password, role, vehicle_admin, meal_admin, approver_doa,
        password_changed_at
      )
-     VALUES ($1, $2, $3, $4, $5, $6, TRUE, TRUE, $7, $8, $9, $10, NOW())
+     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, TRUE, TRUE, $9, $10, $11, $12, NOW())
      RETURNING ${managedUserColumns}`,
     [
-      user.username, user.email, user.displayName, user.department, user.jobTitle, passwordHash,
+      user.username, user.email, user.displayName, user.department, user.jobTitle,
+      user.requesterManager, user.requesterManagerEmail, passwordHash,
       user.role, user.vehicleAdmin, user.mealAdmin, user.approverDoa,
     ],
   );
-  await writeAudit(req.user.email, 'user', user.email, 'create', { role: user.role });
+  await writeAudit(req.user.email, 'user', user.email, 'create', {
+    role: user.role,
+    requesterManager: user.requesterManager,
+    requesterManagerEmail: user.requesterManagerEmail,
+  });
   await enqueueAccountEmail(user.email, user.displayName, 'account_created', 'created');
   res.status(201).json(mapManagedUser(rows[0]));
 });
@@ -610,13 +619,15 @@ app.patch('/api/users/:id', async (req, res) => {
   const { rows } = await queryUserWrite(
     `UPDATE users
      SET username = $2, display_name = $3, department = $4, job_title = $5,
-         role = $6, vehicle_admin = $7, meal_admin = $8, approver_doa = $9,
-         must_change_password = COALESCE($10, must_change_password),
+         requester_manager = $6, requester_manager_email = $7,
+         role = $8, vehicle_admin = $9, meal_admin = $10, approver_doa = $11,
+         must_change_password = COALESCE($12, must_change_password),
          updated_at = NOW()
      WHERE id = $1
      RETURNING ${managedUserColumns}`,
     [
       id, user.username, user.displayName, user.department, user.jobTitle,
+      user.requesterManager, user.requesterManagerEmail,
       user.role, user.vehicleAdmin, user.mealAdmin, user.approverDoa, user.mustChangePassword ?? null,
     ],
   );
@@ -626,6 +637,8 @@ app.patch('/api/users/:id', async (req, res) => {
     mealAdmin: user.mealAdmin,
     approverDoa: user.approverDoa,
     mustChangePassword: user.mustChangePassword,
+    requesterManager: user.requesterManager,
+    requesterManagerEmail: user.requesterManagerEmail,
   });
   res.json(mapManagedUser(rows[0]));
 });
@@ -743,11 +756,12 @@ app.post(
         const passwordHash = isExisting ? existingPasswords.get(user.email) : newPasswordHashes.get(user.email);
         await client.query(
           `INSERT INTO users (
-             username, email, display_name, department, job_title, password_hash,
+             username, email, display_name, department, job_title,
+             requester_manager, requester_manager_email, password_hash,
              is_active, must_change_password, role, vehicle_admin, meal_admin, approver_doa,
              password_changed_at
            )
-           VALUES ($1, $2, $3, $4, $5, $6, TRUE, TRUE, $7, $8, $9, $10, NOW())
+           VALUES ($1, $2, $3, $4, $5, NULL, NULL, $6, TRUE, TRUE, $7, $8, $9, $10, NOW())
            ON CONFLICT (email) DO UPDATE SET
              username = EXCLUDED.username,
              display_name = EXCLUDED.display_name,
@@ -1206,6 +1220,8 @@ function readUserInput(body, includeEmail) {
   const displayName = requireString(body.displayName, 'displayName', 200);
   const department = optionalString(body.department, 'department', 150);
   const jobTitle = optionalString(body.jobTitle, 'jobTitle', 150);
+  const requesterManager = optionalString(body.requesterManager ?? body.requester_manager, 'requesterManager', 200);
+  const requesterManagerEmail = optionalManagerEmail(body.requesterManagerEmail ?? body.requester_manager_email);
   const role = requireString(body.role ?? 'User', 'role', 30);
   if (!validUserRoles.has(role)) throw new HttpError(400, 'Role must be User, ITAdmin, or SuperAdmin.');
   const user = {
@@ -1213,6 +1229,8 @@ function readUserInput(body, includeEmail) {
     displayName,
     department,
     jobTitle,
+    requesterManager,
+    requesterManagerEmail,
     role,
     vehicleAdmin: requireBoolean(body.vehicleAdmin, 'vehicleAdmin'),
     mealAdmin: requireBoolean(body.mealAdmin, 'mealAdmin'),
@@ -1264,6 +1282,15 @@ function optionalString(value, field, maxLength) {
   const normalized = String(value ?? '').trim();
   if (normalized.length > maxLength) throw new HttpError(400, `${field} must be at most ${maxLength} characters.`);
   return normalized || null;
+}
+
+function optionalManagerEmail(value) {
+  const normalized = String(value ?? '').trim().toLowerCase();
+  if (!normalized) return null;
+  if (normalized.length > 254 || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(normalized)) {
+    throw new HttpError(400, 'Requester Manager Email must be a valid email address.');
+  }
+  return normalized;
 }
 
 function requireBoolean(value, field) {
@@ -1556,6 +1583,8 @@ function mapManagedUser(row) {
     displayName: row.display_name,
     department: row.department,
     jobTitle: row.job_title,
+    requesterManager: row.requester_manager,
+    requesterManagerEmail: row.requester_manager_email,
     isActive: row.is_active,
     mustChangePassword: row.must_change_password,
     role: row.role,
@@ -1576,6 +1605,8 @@ function mapAppUser(user) {
     fullName: user.display_name ?? user.displayName,
     department: user.department ?? null,
     jobTitle: user.job_title ?? user.jobTitle ?? null,
+    requesterManager: user.requester_manager ?? user.requesterManager ?? null,
+    requesterManagerEmail: user.requester_manager_email ?? user.requesterManagerEmail ?? null,
     role,
     isITAdmin: role === 'ITAdmin',
     isVehicleAdmin: Boolean(user.vehicle_admin ?? user.vehicleAdmin),
@@ -1593,6 +1624,8 @@ function mapUserProfile(row) {
     displayName: row.display_name,
     department: row.department,
     jobTitle: row.job_title,
+    requesterManager: row.requester_manager,
+    requesterManagerEmail: row.requester_manager_email,
     role: row.role,
     isVehicleAdmin: row.vehicle_admin,
     isMealAdmin: row.meal_admin,

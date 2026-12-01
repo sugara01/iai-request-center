@@ -3,6 +3,7 @@ import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { Link } from 'react-router-dom';
 import { apiRequest } from '@/lib/api';
 import { Badge } from '@/components/ui/badge';
+import { useLanguage } from '@/lib/localization';
 
 type UserProfile = {
   username: string;
@@ -10,6 +11,8 @@ type UserProfile = {
   displayName: string;
   department: string | null;
   jobTitle: string | null;
+  requesterManager: string | null;
+  requesterManagerEmail: string | null;
   role: string;
   isVehicleAdmin: boolean;
   isMealAdmin: boolean;
@@ -41,6 +44,7 @@ function PermissionValue({ enabled }: { enabled: boolean }) {
 }
 
 export default function ProfilePage() {
+  const { t } = useLanguage();
   const queryClient = useQueryClient();
   const { data: profile, isPending, error } = useQuery({
     queryKey: ['profile'],
@@ -107,6 +111,14 @@ export default function ProfilePage() {
             <label className="block space-y-1.5 text-sm font-medium">
               Job Title
               <input className="h-10 w-full rounded-md border bg-background px-3 font-normal" value={jobTitle} onChange={(event) => setJobTitle(event.target.value)} maxLength={150} />
+            </label>
+            <label className="block space-y-1.5 text-sm font-medium">
+              {t('Manager Requester')}
+              <input className="h-10 w-full rounded-md border bg-muted px-3 font-normal" value={profile.requesterManager ?? ''} readOnly />
+            </label>
+            <label className="block space-y-1.5 text-sm font-medium">
+              {t('Email Manager Requester')}
+              <input className="h-10 w-full rounded-md border bg-muted px-3 font-normal" value={profile.requesterManagerEmail ?? ''} readOnly />
             </label>
           </div>
           <div className="space-y-1.5 text-sm font-medium">

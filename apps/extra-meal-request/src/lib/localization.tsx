@@ -107,6 +107,7 @@ const english: Record<string, string> = {
   'Pilih file CSV': 'Choose CSV file', 'Mengimpor pengguna...': 'Importing users...',
   'Edit Pengguna': 'Edit User', 'Tambah Pengguna': 'Add User', 'Username': 'Username',
   'Nama tampilan': 'Display name', 'Role sistem': 'System role', 'Approver DoA': 'DoA Approver',
+  'Manager Requester': 'Requester Manager', 'Email Manager Requester': 'Requester Manager Email',
   'Simpan Pengguna': 'Save User', 'Pengguna baru dibuat dengan password awal dan wajib menggantinya saat login tersedia.': 'New users receive the initial password and must change it when login is available.',
   'Data pengguna diperbarui': 'User updated', 'Pengguna berhasil ditambahkan': 'User added',
   'Pengguna diaktifkan': 'User enabled', 'Pengguna dinonaktifkan': 'User disabled',

@@ -22,6 +22,8 @@ type ManagedUser = {
   displayName: string;
   department: string | null;
   jobTitle: string | null;
+  requesterManager: string | null;
+  requesterManagerEmail: string | null;
   isActive: boolean;
   mustChangePassword: boolean;
   role: UserRole;
@@ -35,6 +37,8 @@ type ManagedUser = {
 type UserForm = Omit<ManagedUser, 'id' | 'isActive' | 'createdAt' | 'updatedAt' | 'lastLogin' | 'department' | 'jobTitle'> & {
   department: string;
   jobTitle: string;
+  requesterManager: string;
+  requesterManagerEmail: string;
 };
 type ImportResult = { created: number; updated: number };
 
@@ -44,6 +48,8 @@ const emptyForm: UserForm = {
   displayName: '',
   department: '',
   jobTitle: '',
+  requesterManager: '',
+  requesterManagerEmail: '',
   mustChangePassword: true,
   role: 'User',
   vehicleAdmin: false,
@@ -142,6 +148,8 @@ export default function UserManagementPage() {
       displayName: user.displayName,
       department: user.department ?? '',
       jobTitle: user.jobTitle ?? '',
+      requesterManager: user.requesterManager ?? '',
+      requesterManagerEmail: user.requesterManagerEmail ?? '',
       mustChangePassword: user.mustChangePassword,
       role: user.role,
       vehicleAdmin: user.vehicleAdmin,
@@ -232,6 +240,12 @@ export default function UserManagementPage() {
               </FormField>
               <FormField label={t('Jabatan')} id="user-job-title">
                 <Input id="user-job-title" value={form.jobTitle} onChange={(event) => setForm({ ...form, jobTitle: event.target.value })} maxLength={150} />
+              </FormField>
+              <FormField label={t('Manager Requester')} id="user-requester-manager">
+                <Input id="user-requester-manager" value={form.requesterManager} onChange={(event) => setForm({ ...form, requesterManager: event.target.value })} maxLength={200} />
+              </FormField>
+              <FormField label={t('Email Manager Requester')} id="user-requester-manager-email">
+                <Input id="user-requester-manager-email" type="email" value={form.requesterManagerEmail} onChange={(event) => setForm({ ...form, requesterManagerEmail: event.target.value })} maxLength={254} />
               </FormField>
               <FormField label={t('Role sistem')} id="user-role">
                 <select
