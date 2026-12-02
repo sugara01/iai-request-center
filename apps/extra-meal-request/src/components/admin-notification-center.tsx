@@ -63,15 +63,19 @@ export function InboxNotificationBell() {
           {unreadCount > 0 && <Badge className="absolute -right-2 -top-2 min-w-5 justify-center px-1 text-xs">{unreadCount > 99 ? '99+' : unreadCount}</Badge>}
         </Button>
       </PopoverTrigger>
-      <PopoverContent align="end" className="w-[min(24rem,calc(100vw-2rem))] p-0">
-        <div className="flex items-center justify-between border-b p-4">
+      <PopoverContent
+        align="end"
+        className="flex w-[min(24rem,calc(100vw-2rem))] flex-col overflow-hidden p-0"
+        style={{ maxHeight: 'min(calc(100dvh - 1rem), var(--radix-popover-content-available-height))' }}
+      >
+        <div className="flex shrink-0 items-center justify-between border-b p-4">
           <div>
             <p className="font-semibold">{t('Notifications')}</p>
             <p className="text-sm text-muted-foreground">{t('{{count}} belum dibaca', { count: unreadCount })}</p>
           </div>
           <Button variant="link" size="sm" onClick={goToNotifications}>{t('Lihat semua')}</Button>
         </div>
-        <ScrollArea className="max-h-96">
+        <ScrollArea className="min-h-0 flex-1">
           {isPending ? (
             <div className="flex items-center justify-center gap-2 p-8 text-sm text-muted-foreground"><LoaderCircle className="size-4 animate-spin" />{t('Memuat notifikasi...')}</div>
           ) : isError ? (
