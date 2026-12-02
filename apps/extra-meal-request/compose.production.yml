@@ -1,0 +1,84 @@
+services:
+
+  postgres:
+    image: postgres:17-alpine
+    container_name: iai-prod-postgres
+    restart: unless-stopped
+
+    ports:
+      - "127.0.0.1:5434:5432"
+
+    environment:
+      POSTGRES_DB: iai_request_center
+      POSTGRES_USER: iai_app
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
+
+    volumes:
+      - iai-prod-postgres-data:/var/lib/postgresql/data
+      - ./server/schema.sql:/docker-entrypoint-initdb.d/001-schema.sql:ro
+
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U iai_app -d iai_request_center"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+    networks:
+      - iai-prod-network
+
+
+  backend:
+    build:
+      context: ./server
+      dockerfile: Dockerfile
+
+    container_name: iai-prod-backend
+    restart: unless-stopped
+
+    environment:
+      NODE_ENV: production
+      API_HOST: 0.0.0.0
+      API_PORT: 3001
+
+      DATABASE_URL: postgresql://iai_app:${POSTGRES_PASSWORD}@postgres:5432/iai_request_center
+
+      JWT_SECRET: ${JWT_SECRET}
+
+      SMTP_CREDENTIAL_ENCRYPTION_KEY: ${SMTP_CREDENTIAL_ENCRYPTION_KEY}
+
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+    networks:
+      - iai-prod-network
+
+
+  frontend:
+    build:
+      context: .
+      dockerfile: Dockerfile
+
+    container_name: iai-prod-frontend
+    restart: unless-stopped
+
+    ports:
+      - "8081:80"
+
+    depends_on:
+      - backend
+
+    networks:
+      - iai-prod-network
+
+
+networks:
+
+  iai-prod-network:
+    name: iai-prod-network
+
+
+volumes:
+
+  iai-prod-postgres-data:
+    name: iai-prod-postgres-data

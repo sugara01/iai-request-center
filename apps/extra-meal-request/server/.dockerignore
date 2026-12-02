@@ -1,0 +1,16 @@
+node_modules
+npm-debug.log*
+*.log
+
+.git
+.gitignore
+
+.env
+.env.*
+!.env.example
+
+*.test.mjs
+
+coverage
+.DS_Store
+Thumbs.db
