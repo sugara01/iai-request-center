@@ -147,13 +147,25 @@ export async function getRoleRecipients(pool, role, excludeEmail) {
         : null;
   if (!column) return [];
   const { rows } = await pool.query(
-    `SELECT email FROM users
+    `SELECT id, email FROM users
      WHERE is_active = TRUE AND ${column} = TRUE
        AND ($1::TEXT IS NULL OR LOWER(email) <> LOWER($1))
      ORDER BY email`,
     [excludeEmail ?? null],
   );
-  return [...new Set(rows.map((row) => String(row.email).trim().toLowerCase()))];
+  const recipients = new Set();
+  let invalidCount = 0;
+  for (const row of rows) {
+    try {
+      recipients.add(requireEmailAddress(row.email, `${role} recipient`));
+    } catch {
+      invalidCount += 1;
+    }
+  }
+  if (invalidCount > 0) {
+    console.warn(`Skipped ${invalidCount} invalid ${role} email recipient(s).`);
+  }
+  return [...recipients];
 }
 
 export async function createTransport(pool) {
@@ -168,6 +180,7 @@ export async function createTransport(pool) {
     secure: row.security === 'SSL/TLS',
     requireTLS: row.security === 'STARTTLS',
     connectionTimeout: row.connection_timeout_ms,
+    socketTimeout: row.connection_timeout_ms,
   };
   if (row.authentication_required) {
     const password = decryptPassword(row);
@@ -202,7 +215,11 @@ export async function sendTestEmail(pool, recipient, language = 'id') {
   return { success: true, messageId: String(result.messageId ?? '') };
 }
 
-export async function resolveCcRecipients(pool, { module, toRecipient }, values = {}) {
+export async function resolveCcRecipients(pool, {
+  module,
+  toRecipient,
+  excludeRecipients = [],
+}, values = {}) {
   if (!['vehicle', 'meal'].includes(module)) return { cc: [], warning: null };
   const { rows: rules } = await pool.query(
     `SELECT r.*
@@ -214,6 +231,7 @@ export async function resolveCcRecipients(pool, { module, toRecipient }, values 
   if (!rule?.enabled) return { cc: [], warning: null };
 
   const cc = new Set();
+  const warnings = [];
   const { rows: fixedUsers } = await pool.query(
     `SELECT u.email
      FROM email_recipient_rule_users ru
@@ -226,11 +244,10 @@ export async function resolveCcRecipients(pool, { module, toRecipient }, values 
     try {
       cc.add(requireEmailAddress(row.email, 'CC recipient'));
     } catch {
-      // Invalid or stale user addresses are ignored.
+      warnings.push('One or more configured CC email addresses were invalid and skipped.');
     }
   }
 
-  let warning = null;
   if (module === 'vehicle' && rule.include_requester_manager) {
     const requesterEmail = String(values.requester_email ?? '').trim();
     if (requesterEmail) {
@@ -242,22 +259,151 @@ export async function resolveCcRecipients(pool, { module, toRecipient }, values 
       );
       const managerEmail = requesters[0]?.requester_manager_email;
       if (!String(managerEmail ?? '').trim()) {
-        warning = 'Requester manager email is missing.';
+        warnings.push('Requester manager email is missing.');
       } else {
         try {
           cc.add(requireEmailAddress(managerEmail, 'Requester manager'));
         } catch {
-          warning = 'Requester manager email is invalid.';
+          warnings.push('Requester manager email is invalid.');
         }
       }
     } else {
-      warning = 'Requester email is unavailable.';
+      warnings.push('Requester email is unavailable for manager routing.');
     }
   }
 
-  const normalizedTo = String(toRecipient ?? '').trim().toLowerCase();
-  cc.delete(normalizedTo);
-  return { cc: [...cc], warning };
+  const excluded = new Set(
+    [toRecipient, ...excludeRecipients]
+      .map((recipient) => String(recipient ?? '').trim().toLowerCase())
+      .filter(Boolean),
+  );
+  const filteredCc = [...cc].filter((recipient) => !excluded.has(recipient));
+  return { cc: filteredCc, warning: warnings.length ? [...new Set(warnings)].join(' ') : null };
+}
+
+async function writeEmailRoutingAudit(pool, {
+  createdBy,
+  module,
+  relatedRequestId,
+  action,
+  details,
+}) {
+  await pool.query(
+    `INSERT INTO audit_log (actor_email, entity_type, entity_id, action, details)
+     VALUES ($1, 'email_delivery', $2, $3, $4::JSONB)`,
+    [
+      createdBy ?? 'system',
+      String(relatedRequestId ?? module),
+      action,
+      JSON.stringify(details),
+    ],
+  );
+}
+
+export async function enqueueEmailBatch(pool, {
+  module,
+  relatedRequestId,
+  values,
+  language = 'id',
+  createdBy,
+  deliveries,
+}) {
+  const warnings = [];
+  const recipients = [];
+  const seenRecipients = new Set();
+  for (const delivery of deliveries) {
+    let recipient;
+    try {
+      recipient = requireEmailAddress(delivery.recipient, `${delivery.recipientType ?? 'Email'} recipient`);
+    } catch {
+      warnings.push(`${delivery.recipientType === 'requester' ? 'Requester' : 'Internal'} email is missing or invalid; delivery was skipped.`);
+      continue;
+    }
+    if (seenRecipients.has(recipient)) continue;
+    seenRecipients.add(recipient);
+    recipients.push({ ...delivery, recipient });
+  }
+
+  let configuredCc = [];
+  let ccWarning = null;
+  if (recipients.length > 0) {
+    const ccRouting = await resolveCcRecipients(pool, {
+      module,
+      toRecipient: recipients.find((delivery) => delivery.recipientType === 'requester')?.recipient
+        ?? recipients[0].recipient,
+      excludeRecipients: recipients.map((delivery) => delivery.recipient),
+    }, values);
+    configuredCc = ccRouting.cc;
+    ccWarning = ccRouting.warning;
+    if (ccWarning) warnings.push(ccWarning);
+  }
+
+  const templates = new Map();
+  const missingTemplates = new Set();
+  for (const templateKey of new Set(recipients.map((delivery) => delivery.templateKey))) {
+    const { rows } = await pool.query(
+      'SELECT * FROM email_templates WHERE template_key = $1 AND is_active = TRUE',
+      [templateKey],
+    );
+    if (rows[0]) templates.set(templateKey, rows[0]);
+    else missingTemplates.add(templateKey);
+  }
+  if (missingTemplates.size > 0) {
+    warnings.push(`Active email template(s) missing or disabled: ${[...missingTemplates].join(', ')}.`);
+  }
+
+  const deliverableRecipients = recipients.filter((delivery) => templates.has(delivery.templateKey));
+  const ccOwner = deliverableRecipients.find((delivery) => delivery.recipientType === 'requester')
+    ?? deliverableRecipients[0];
+  const queued = [];
+  for (const delivery of deliverableRecipients) {
+    const rendered = renderTemplate(templates.get(delivery.templateKey), values, language);
+    const cc = delivery === ccOwner ? configuredCc : [];
+    const resolutionWarning = delivery === ccOwner
+      ? [...new Set(warnings)].join(' ') || null
+      : null;
+    const fullIdempotencyKey = `${delivery.idempotencyKey}:${delivery.recipient}`;
+    const { rows: inserted } = await pool.query(
+      `INSERT INTO email_deliveries (
+         event_type, module, related_request_id, recipient, subject, template_key,
+         status, idempotency_key, rendered_html, created_by, cc, resolution_warning
+       ) VALUES ($1,$2,$3,$4,$5,$6,'Queued',$7,$8,$9,$10::TEXT[],$11)
+       ON CONFLICT (idempotency_key, recipient) DO NOTHING
+       RETURNING id`,
+      [
+        delivery.eventType, module, relatedRequestId ?? null, delivery.recipient, rendered.subject,
+        delivery.templateKey, fullIdempotencyKey, rendered.html, createdBy ?? null, cc, resolutionWarning,
+      ],
+    );
+    if (inserted[0]) queued.push(inserted[0]);
+  }
+
+  if (warnings.length > 0) {
+    await writeEmailRoutingAudit(pool, {
+      createdBy,
+      module,
+      relatedRequestId,
+      action: 'recipient_routing_warning',
+      details: {
+        eventTypes: [...new Set(deliveries.map((delivery) => delivery.eventType))],
+        warnings: [...new Set(warnings)],
+        queuedDeliveryCount: queued.length,
+      },
+    });
+  }
+  if (deliveries.length > 0 && deliverableRecipients.length === 0 && warnings.length === 0) {
+    await writeEmailRoutingAudit(pool, {
+      createdBy,
+      module,
+      relatedRequestId,
+      action: 'email_enqueue_skipped',
+      details: {
+        eventTypes: [...new Set(deliveries.map((delivery) => delivery.eventType))],
+        reason: 'No valid recipient or active template was available.',
+      },
+    });
+  }
+  return { queued, warnings: [...new Set(warnings)] };
 }
 
 export async function enqueueEmail(pool, {
@@ -271,44 +417,39 @@ export async function enqueueEmail(pool, {
   language = 'id',
   createdBy,
 }) {
-  const normalizedRecipient = requireEmailAddress(recipient, 'Recipient');
-  const routing = await resolveCcRecipients(pool, {
+  const result = await enqueueEmailBatch(pool, {
     module,
-    toRecipient: normalizedRecipient,
-  }, values);
-  const cc = routing.cc;
-  const resolutionWarning = routing.warning;
-  const { rows } = await pool.query(
-    'SELECT * FROM email_templates WHERE template_key = $1 AND is_active = TRUE',
-    [templateKey],
-  );
-  const template = rows[0];
-  if (!template) return null;
-  const rendered = renderTemplate(template, values, language);
-  const fullIdempotencyKey = `${idempotencyKey}:${normalizedRecipient}`;
-  const { rows: inserted } = await pool.query(
-    `INSERT INTO email_deliveries (
-       event_type, module, related_request_id, recipient, subject, template_key,
-       status, idempotency_key, rendered_html, created_by, cc, resolution_warning
-     ) VALUES ($1,$2,$3,$4,$5,$6,'Queued',$7,$8,$9,$10::TEXT[],$11)
-     ON CONFLICT (idempotency_key, recipient) DO NOTHING
-     RETURNING id`,
-    [
-      eventType, module, relatedRequestId ?? null, normalizedRecipient, rendered.subject,
-      templateKey, fullIdempotencyKey, rendered.html, createdBy ?? null, cc, resolutionWarning,
-    ],
-  );
-  return inserted[0] ?? null;
+    relatedRequestId,
+    values,
+    language,
+    createdBy,
+    deliveries: [{
+      eventType,
+      recipient,
+      recipientType: 'requester',
+      templateKey,
+      idempotencyKey,
+    }],
+  });
+  return result.queued[0] ?? null;
 }
 
 export async function processEmailQueue(pool, limit = 10) {
   const { rows: deliveries } = await pool.query(
-    `SELECT * FROM email_deliveries
-     WHERE status = 'Queued'
-       AND (next_attempt_at IS NULL OR next_attempt_at <= NOW())
-     ORDER BY created_at ASC
-     LIMIT $1
-     FOR UPDATE SKIP LOCKED`,
+    `WITH candidates AS (
+       SELECT id FROM email_deliveries
+       WHERE status = 'Queued'
+         AND (next_attempt_at IS NULL OR next_attempt_at <= NOW())
+         AND (locked_at IS NULL OR locked_at <= NOW() - INTERVAL '5 minutes')
+       ORDER BY created_at ASC
+       LIMIT $1
+       FOR UPDATE SKIP LOCKED
+     )
+     UPDATE email_deliveries AS delivery
+     SET locked_at = NOW()
+     FROM candidates
+     WHERE delivery.id = candidates.id
+     RETURNING delivery.*`,
     [limit],
   );
   for (const delivery of deliveries) {
@@ -317,19 +458,13 @@ export async function processEmailQueue(pool, limit = 10) {
 }
 
 async function deliverEmail(pool, delivery) {
-  let transport;
-  try {
-    transport = await createTransport(pool);
-  } catch (error) {
-    await failDelivery(pool, delivery, error);
-    return;
-  }
   const attemptNumber = delivery.attempt_count + 1;
   await pool.query(
-    `UPDATE email_deliveries SET attempt_count = $2 WHERE id = $1`,
+    'UPDATE email_deliveries SET attempt_count = $2 WHERE id = $1',
     [delivery.id, attemptNumber],
   );
   try {
+    const transport = await createTransport(pool);
     const result = await transport.transporter.sendMail({
       from: transport.row.sender_name
         ? `"${transport.row.sender_name}" <${transport.row.sender_email}>`
@@ -343,7 +478,8 @@ async function deliverEmail(pool, delivery) {
     });
     await pool.query(
       `UPDATE email_deliveries
-       SET status = 'Sent', smtp_response = $2, sent_at = NOW(), next_attempt_at = NULL
+       SET status = 'Sent', smtp_response = $2, sent_at = NOW(),
+           next_attempt_at = NULL, locked_at = NULL
        WHERE id = $1`,
       [delivery.id, String(result.response ?? result.messageId ?? 'Sent').slice(0, 2000)],
     );
@@ -361,25 +497,21 @@ async function deliverEmail(pool, delivery) {
 async function failDelivery(pool, delivery, error, attemptNumber = delivery.attempt_count) {
   const settings = await getSmtpSettings(pool);
   const maxAttempts = settings.maximumRetryAttempts;
+  const retryDelays = [60000, 300000, 900000];
   const nextAttempt = attemptNumber < maxAttempts
-    ? [60000, 300000, 900000][Math.max(0, attemptNumber - 1)]
+    ? retryDelays[Math.min(Math.max(0, attemptNumber - 1), retryDelays.length - 1)]
     : null;
   const message = sanitizeError(error);
   await pool.query(
     `UPDATE email_deliveries
-     SET status = 'Queued',
+     SET status = CASE WHEN $4::BIGINT IS NULL THEN 'Failed' ELSE 'Queued' END,
          error_message = $2,
          failed_at = CASE WHEN $3::BOOLEAN THEN NOW() ELSE failed_at END,
-         next_attempt_at = CASE WHEN $4::BIGINT IS NULL THEN NULL ELSE NOW() + ($4::BIGINT * INTERVAL '1 millisecond') END
+         next_attempt_at = CASE WHEN $4::BIGINT IS NULL THEN NULL ELSE NOW() + ($4::BIGINT * INTERVAL '1 millisecond') END,
+         locked_at = NULL
      WHERE id = $1`,
     [delivery.id, message, nextAttempt === null, nextAttempt],
   );
-  if (nextAttempt === null) {
-    await pool.query(
-      `UPDATE email_deliveries SET status = 'Failed', failed_at = NOW() WHERE id = $1`,
-      [delivery.id],
-    );
-  }
   await pool.query(
     `INSERT INTO email_delivery_attempts
      (delivery_id, attempt_number, status, error_message)

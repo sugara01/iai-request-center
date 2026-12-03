@@ -242,9 +242,12 @@ CREATE TABLE IF NOT EXISTS email_deliveries (
   sent_at TIMESTAMPTZ,
   failed_at TIMESTAMPTZ,
   next_attempt_at TIMESTAMPTZ,
+  locked_at TIMESTAMPTZ,
   created_by TEXT,
   created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
+
+ALTER TABLE email_deliveries ADD COLUMN IF NOT EXISTS locked_at TIMESTAMPTZ;
 
 CREATE UNIQUE INDEX IF NOT EXISTS email_deliveries_idempotency_recipient_idx
   ON email_deliveries (idempotency_key, recipient);

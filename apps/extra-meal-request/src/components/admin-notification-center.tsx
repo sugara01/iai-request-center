@@ -4,8 +4,8 @@ import { useNavigate } from 'react-router-dom';
 import { toast } from 'sonner';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
-import { Popover, PopoverContent, PopoverTrigger } from '@/components/ui/popover';
 import { ScrollArea } from '@/components/ui/scroll-area';
+import { Sheet, SheetContent, SheetTitle, SheetTrigger } from '@/components/ui/sheet';
 import { useMealRequests } from '@/hooks/use-meal-requests';
 import { useVehicleRequests } from '@/hooks/use-vehicle-requests';
 import type { MealRequest } from '@/lib/meal-store';
@@ -56,21 +56,17 @@ export function InboxNotificationBell() {
     return Number.isNaN(date.getTime()) ? value : new Intl.DateTimeFormat(undefined, { dateStyle: 'medium', timeStyle: 'short' }).format(date);
   };
   return (
-    <Popover open={open} onOpenChange={setOpen}>
-      <PopoverTrigger asChild>
+    <Sheet open={open} onOpenChange={setOpen}>
+      <SheetTrigger asChild>
         <Button variant="outline" size="icon" className="relative" aria-label={t('Notifikasi belum dibaca: {{count}}', { count: unreadCount })}>
           <Bell className="size-4" />
           {unreadCount > 0 && <Badge className="absolute -right-2 -top-2 min-w-5 justify-center px-1 text-xs">{unreadCount > 99 ? '99+' : unreadCount}</Badge>}
         </Button>
-      </PopoverTrigger>
-      <PopoverContent
-        align="end"
-        className="flex w-[min(24rem,calc(100vw-2rem))] flex-col overflow-hidden p-0"
-        style={{ maxHeight: 'min(calc(100dvh - 1rem), var(--radix-popover-content-available-height))' }}
-      >
-        <div className="flex shrink-0 items-center justify-between border-b p-4">
+      </SheetTrigger>
+      <SheetContent className="h-full w-[min(24rem,100vw)] max-w-none gap-0 overflow-hidden p-0">
+        <div className="flex shrink-0 items-center justify-between border-b p-4 pr-12">
           <div>
-            <p className="font-semibold">{t('Notifications')}</p>
+            <SheetTitle className="font-semibold">{t('Notifications')}</SheetTitle>
             <p className="text-sm text-muted-foreground">{t('{{count}} belum dibaca', { count: unreadCount })}</p>
           </div>
           <Button variant="link" size="sm" onClick={goToNotifications}>{t('Lihat semua')}</Button>
@@ -102,7 +98,7 @@ export function InboxNotificationBell() {
             );
           })}
         </ScrollArea>
-      </PopoverContent>
-    </Popover>
+      </SheetContent>
+    </Sheet>
   );
 }

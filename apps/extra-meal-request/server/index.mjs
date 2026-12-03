@@ -19,10 +19,16 @@ import {
   setSessionCookie,
 } from './auth.mjs';
 import { mapInboxApproval, mapUserNotification, mealGroupHasPendingApproval } from './inbox.mjs';
+import { buildAccountEmailContext } from './email-context.mjs';
+import {
+  enqueueMealRequestEmails,
+  enqueueMealStatusEmail,
+  enqueueVehicleStatusEmail,
+  enqueueVehicleSubmittedEmail,
+} from './email-event-delivery.mjs';
 import {
   encryptPassword,
   enqueueEmail,
-  getRoleRecipients,
   getSmtpSettings,
   processEmailQueue,
   sendTestEmail,
@@ -479,7 +485,7 @@ app.post('/api/email/audit/:id/retry', async (req, res) => {
   await requireUserAdmin(req);
   const id = parseId(req.params.id);
   const { rows } = await pool.query(
-    `UPDATE email_deliveries SET status='Queued', failed_at=NULL, next_attempt_at=NOW()
+    `UPDATE email_deliveries SET status='Queued', failed_at=NULL, next_attempt_at=NOW(), locked_at=NULL
      WHERE id=$1 AND status='Failed'
      RETURNING id`,
     [id],
@@ -685,15 +691,18 @@ app.post('/api/auth/change-password', async (req, res) => {
   }
   const passwordHash = await hashPassword(newPassword);
   const client = await pool.connect();
+  let updatedUser;
   try {
     await client.query('BEGIN');
-    await client.query(
+    const { rows } = await client.query(
       `UPDATE users
        SET password_hash = $2, must_change_password = FALSE,
            password_changed_at = NOW(), updated_at = NOW()
-       WHERE id = $1`,
+       WHERE id = $1
+       RETURNING email, display_name, is_active, created_at, updated_at, password_changed_at`,
       [req.user.id, passwordHash],
     );
+    updatedUser = rows[0];
     await client.query(
       'UPDATE auth_sessions SET revoked_at = NOW() WHERE user_id = $1 AND id <> $2 AND revoked_at IS NULL',
       [req.user.id, req.user.sessionId],
@@ -707,7 +716,7 @@ app.post('/api/auth/change-password', async (req, res) => {
     client.release();
   }
   await writeAudit(req.user.email, 'user', req.user.email, 'change_password', {});
-  await enqueueAccountEmail(req.user.email, req.user.fullName ?? req.user.email, 'password_changed', 'password_changed');
+  await enqueueAccountEmail(updatedUser, 'password_changed', 'password_changed', req.user.email);
   res.json({ message: 'Password changed successfully.' });
 });
 
@@ -744,7 +753,7 @@ app.post('/api/users', async (req, res) => {
     requesterManager: user.requesterManager,
     requesterManagerEmail: user.requesterManagerEmail,
   });
-  await enqueueAccountEmail(user.email, user.displayName, 'account_created', 'created');
+  await enqueueAccountEmail(rows[0], 'account_created', 'created', req.user.email);
   res.status(201).json(mapManagedUser(rows[0]));
 });
 
@@ -817,7 +826,7 @@ app.patch('/api/users/:id/status', async (req, res) => {
     );
   }
   await writeAudit(req.user.email, 'user', rows[0].email, isActive ? 'enable' : 'disable', {});
-  await enqueueAccountEmail(rows[0].email, rows[0].display_name, isActive ? 'account_enabled' : 'account_disabled', isActive ? 'enabled' : 'disabled');
+  await enqueueAccountEmail(rows[0], isActive ? 'account_enabled' : 'account_disabled', isActive ? 'enabled' : 'disabled', req.user.email);
   res.json(mapManagedUser(rows[0]));
 });
 
@@ -831,21 +840,22 @@ app.post('/api/users/:id/reset-password', async (req, res) => {
   }
   const passwordHash = await hashPassword(DEFAULT_USER_PASSWORD);
   const client = await pool.connect();
-  let email;
+  let updatedUser;
   try {
     await client.query('BEGIN');
     const { rows } = await client.query(
       `UPDATE users SET password_hash = $2, must_change_password = TRUE,
                         password_changed_at = NOW(), updated_at = NOW()
-       WHERE id = $1 RETURNING email`,
+       WHERE id = $1
+       RETURNING email, display_name, is_active, created_at, updated_at, password_changed_at`,
       [id, passwordHash],
     );
-    email = rows[0].email;
+    updatedUser = rows[0];
     await client.query(
       'UPDATE auth_sessions SET revoked_at = NOW() WHERE user_id = $1 AND revoked_at IS NULL',
       [id],
     );
-    await insertUserNotification(client, email, 'password_reset', 'user', email);
+    await insertUserNotification(client, updatedUser.email, 'password_reset', 'user', updatedUser.email);
     await client.query('COMMIT');
   } catch (error) {
     await client.query('ROLLBACK');
@@ -853,8 +863,8 @@ app.post('/api/users/:id/reset-password', async (req, res) => {
   } finally {
     client.release();
   }
-  await writeAudit(req.user.email, 'user', email, 'reset_password', {});
-  await enqueueAccountEmail(email, current.display_name, 'password_reset', 'password_reset');
+  await writeAudit(req.user.email, 'user', updatedUser.email, 'reset_password', {});
+  await enqueueAccountEmail(updatedUser, 'password_reset', 'password_reset', req.user.email);
   res.json({ message: 'Password reset to the initial password; it must be changed at first login.' });
 });
 
@@ -1016,8 +1026,8 @@ app.post('/api/meal-requests', async (req, res) => {
       mealAdmin: true,
     });
     await connection.query('COMMIT');
-    await writeAudit(req.user.email, 'meal_request', requestId, 'create_group', { recordCount: created.length });
-    await enqueueMealRequestEmails(created, 'submitted', req.user.email);
+    const actionDate = await writeAudit(req.user.email, 'meal_request', requestId, 'create_group', { recordCount: created.length });
+    await enqueueMealRequestEmails(pool, created, req.user.email, actionDate);
     res.status(201).json(created.map(mapMealRequest));
   } catch (error) {
     await connection.query('ROLLBACK');
@@ -1077,9 +1087,9 @@ app.patch('/api/meal-requests/:requestId/status', async (req, res) => {
   } finally {
     connection.release();
   }
-  await writeAudit(req.user.email, 'meal_request', req.params.requestId, 'update_group_status', { status });
+  const actionDate = await writeAudit(req.user.email, 'meal_request', req.params.requestId, 'update_group_status', { status });
   if (status === 'Approved' || status === 'Rejected') {
-    await enqueueMealStatusEmail(req.params.requestId, rows, status, req.user.email);
+    await enqueueMealStatusEmail(pool, req.params.requestId, rows, status, req.user.email, actionDate);
   }
   res.json(rows.map(mapMealRequest));
 });
@@ -1202,7 +1212,7 @@ app.post('/api/vehicle-requests', async (req, res) => {
     connection.release();
   }
   await writeAudit(req.user.email, 'vehicle_request', requestNumber, 'create', {});
-  await enqueueVehicleSubmittedEmail(created, req.user.email);
+  await enqueueVehicleSubmittedEmail(pool, created, req.user.email);
   res.status(201).json(mapVehicleRequest(created));
 });
 
@@ -1335,7 +1345,7 @@ app.patch('/api/vehicle-requests/:id', async (req, res) => {
     }
     await connection.query('COMMIT');
     await writeAudit(req.user.email, 'vehicle_request', current.request_number, 'update', body);
-    await enqueueVehicleStatusEmail(rows[0], status, req.user.email);
+    await enqueueVehicleStatusEmail(pool, rows[0], status, req.user.email);
     res.json(mapVehicleRequest(rows[0]));
   } catch (error) {
     await connection.query('ROLLBACK');
@@ -1517,10 +1527,14 @@ async function requireUserAdmin(req) {
 }
 
 async function writeAudit(actorEmail, entityType, entityId, action, details) {
-  await pool.query(
-    'INSERT INTO audit_log (actor_email, entity_type, entity_id, action, details) VALUES ($1, $2, $3, $4, $5)',
+  const { rows } = await pool.query(
+    `INSERT INTO audit_log (actor_email, entity_type, entity_id, action, details)
+     VALUES ($1, $2, $3, $4, $5)
+     RETURNING created_at`,
     [actorEmail, entityType, String(entityId), action, JSON.stringify(details)],
   );
+  if (!rows[0]) throw new Error('Audit log entry was not returned after insertion.');
+  return rows[0].created_at;
 }
 
 async function insertRoleNotifications(client, {
@@ -1552,173 +1566,14 @@ async function insertUserNotification(client, email, eventType, relatedEntityTyp
   );
 }
 
-async function enqueueAccountEmail(email, displayName, templateKey, eventType) {
+async function enqueueAccountEmail(user, templateKey, eventType, createdBy) {
   await enqueueEmail(pool, {
     eventType,
     module: 'account',
-    recipient: email,
+    recipient: user.email,
     templateKey,
-    idempotencyKey: `account_${eventType}_${email}_${new Date().toISOString()}`,
-    values: {
-      display_name: displayName,
-      email,
-      account_status: eventType === 'disabled' ? 'Disabled' : eventType === 'enabled' ? 'Enabled' : 'Active',
-      action_date: new Date().toISOString(),
-    },
-  });
-}
-
-async function enqueueVehicleSubmittedEmail(row, createdBy) {
-  const values = {
-    request_id: row.request_number,
-    requester_name: row.requester_name,
-    requester_email: row.requester_email,
-    current_status: 'Submitted',
-    created_date: row.created_at,
-    destination: row.destination_key,
-    destination_detail: row.destination_other ?? '',
-    pickup_date: row.pickup_date,
-    pickup_time: row.pickup_time,
-    pickup_point: row.pickup_point,
-    purpose: row.purpose,
-  };
-  await enqueueEmail(pool, {
-    eventType: 'vehicle_submitted',
-    module: 'vehicle',
-    relatedRequestId: row.request_number,
-    recipient: row.requester_email,
-    templateKey: 'vehicle_submitted',
-    idempotencyKey: `vehicle_submitted_${row.request_number}`,
-    values,
-    createdBy,
-  });
-  for (const recipient of await getRoleRecipients(pool, 'vehicle_admin', row.requester_email)) {
-    await enqueueEmail(pool, {
-      eventType: 'vehicle_submitted_action_required',
-      module: 'vehicle',
-      relatedRequestId: row.request_number,
-      recipient,
-      templateKey: 'vehicle_submitted',
-      idempotencyKey: `vehicle_submitted_action_required_${row.request_number}`,
-      values,
-      createdBy,
-    });
-  }
-}
-
-async function enqueueVehicleStatusEmail(row, status, createdBy) {
-  if (!['PendingPlantDirectorApproval', 'RejectedVehicleNotAvailable', 'Approved', 'RejectedPlantDirector'].includes(status)) return;
-  const eventType = status === 'PendingPlantDirectorApproval'
-    ? 'vehicle_available'
-    : status === 'RejectedVehicleNotAvailable'
-      ? 'vehicle_not_available'
-      : status === 'Approved'
-        ? 'vehicle_approved'
-        : 'vehicle_rejected';
-  const templateKey = eventType;
-  const values = {
-    request_id: row.request_number,
-    requester_name: row.requester_name,
-    requester_email: row.requester_email,
-    current_status: status,
-    updated_date: row.last_update,
-    action_date: row.last_update,
-    admin_decision: row.admin_decision_key ?? '',
-    admin_notes: row.admin_note ?? '',
-    plant_director_decision: row.director_decision_key ?? '',
-    plant_director_notes: row.director_note ?? '',
-  };
-  await enqueueEmail(pool, {
-    eventType,
-    module: 'vehicle',
-    relatedRequestId: row.request_number,
-    recipient: row.requester_email,
-    templateKey,
-    idempotencyKey: `${eventType}_${row.request_number}`,
-    values,
-    createdBy,
-  });
-  if (status === 'PendingPlantDirectorApproval') {
-    for (const recipient of await getRoleRecipients(pool, 'approver_doa', row.requester_email)) {
-      await enqueueEmail(pool, {
-        eventType: 'vehicle_available_action_required',
-        module: 'vehicle',
-        relatedRequestId: row.request_number,
-        recipient,
-        templateKey,
-        idempotencyKey: `vehicle_available_action_required_${row.request_number}`,
-        values,
-        createdBy,
-      });
-    }
-  }
-}
-
-async function enqueueMealRequestEmails(rows, eventType, createdBy) {
-  const first = rows[0];
-  if (!first) return;
-  const values = {
-    request_id: first.request_id,
-    requester_name: first.requester_name,
-    requester_email: first.requester_email,
-    current_status: 'Submitted',
-    created_date: first.created_at,
-    department: first.department,
-    purpose: first.purpose,
-    start_date: first.start_date,
-    end_date: first.end_date,
-    duration_hours: first.duration_hours ?? '',
-    meal_category: first.meal_category,
-    quantity: first.quantity,
-    additional: first.additional,
-  };
-  await enqueueEmail(pool, {
-    eventType: 'meal_submitted',
-    module: 'meal',
-    relatedRequestId: first.request_id,
-    recipient: first.requester_email,
-    templateKey: 'meal_submitted',
-    idempotencyKey: `meal_submitted_${first.request_id}`,
-    values,
-    createdBy,
-  });
-  for (const recipient of await getRoleRecipients(pool, 'meal_admin', first.requester_email)) {
-    await enqueueEmail(pool, {
-      eventType: 'meal_submitted_action_required',
-      module: 'meal',
-      relatedRequestId: first.request_id,
-      recipient,
-      templateKey: 'meal_submitted',
-      idempotencyKey: `meal_submitted_action_required_${first.request_id}`,
-      values,
-      createdBy,
-    });
-  }
-}
-
-async function enqueueMealStatusEmail(requestId, rows, status, createdBy) {
-  const first = rows[0];
-  if (!first) return;
-  const templateKey = status === 'Approved' ? 'meal_approved' : 'meal_rejected';
-  await enqueueEmail(pool, {
-    eventType: status === 'Approved' ? 'meal_approved' : 'meal_rejected',
-    module: 'meal',
-    relatedRequestId: requestId,
-    recipient: first.requester_email,
-    templateKey,
-    idempotencyKey: `${templateKey}_${requestId}`,
-    values: {
-      request_id: requestId,
-      requester_name: first.requester_name,
-      requester_email: first.requester_email,
-      current_status: status,
-      action_date: new Date().toISOString(),
-      department: first.department,
-      start_date: first.start_date,
-      end_date: first.end_date,
-      meal_category: first.meal_category,
-      quantity: first.quantity,
-    },
+    idempotencyKey: `account_${eventType}_${user.email}_${new Date().toISOString()}`,
+    values: buildAccountEmailContext(user, eventType),
     createdBy,
   });
 }
